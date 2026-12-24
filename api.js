@@ -1,0 +1,284 @@
+// 大模型接口层：OpenAI 兼容格式（/chat/completions、/audio/transcriptions）
+// 所有请求由浏览器直连你在「设置」里填写的服务地址，Key 只保存在本机 localStorage
+import { getSettings } from './store.js';
+
+const POLISH_SYSTEM = `你是速记整理助手。用户给你一段在会议或外出时随手写的速记草稿，可能零散、不通顺、不完整。请把它整理成通顺、连贯的文字：
+1. 补全残缺的语句，理顺逻辑和先后顺序；
+2. 修正错别字、语病和标点；
+3. 严格保留原意和全部信息点：不得改变意思，不得增加原文没有的事实、人名、数字、结论，不得删减要点；不确定的地方保留原样，不要编造；
+4. 不要添加标题、评论、解释或任何前后缀，只输出整理后的正文。`;
+
+const MINUTES_SYSTEM = `你是会议纪要整理助手。请仅依据用户提供的速记笔记与录音转写材料，整理成结构化会议纪要，不得编造材料中没有的事实、人名、数字或时间。
+严格只输出一个 JSON 对象，不要输出解释文字，不要使用代码块。格式如下：
+{"topics":["议题"],"points":["要点"],"todos":["待办事项"],"conclusions":["结论"]}
+要求：
+- topics：会议讨论的议题，1~6 条；
+- points：各议题下的关键信息与讨论要点，合并重复、理顺语序，每条一句完整的话；
+- todos：明确的待办事项，材料中有负责人或期限就一并写出，没有就只写事项；
+- conclusions：形成的结论或决定，没有明确结论时输出空数组；
+- 每一项都是字符串，不要嵌套对象。`;
+
+function trimBase(baseUrl) {
+  return String(baseUrl || '').trim().replace(/\/+$/, '');
+}
+
+function chatUrl(baseUrl) {
+  const b = trimBase(baseUrl);
+  if (!b) throw new Error('未填写文本模型的 Base URL，请到「设置」填写');
+  return /\/chat\/completions$/.test(b) ? b : b + '/chat/completions';
+}
+
+function asrUrl(baseUrl) {
+  const b = trimBase(baseUrl);
+  if (!b) throw new Error('未填写语音转写的 Base URL，请到「设置」填写');
+  return /\/audio\/transcriptions$/.test(b) ? b : b + '/audio/transcriptions';
+}
+
+async function requestJson(url, options = {}, timeoutMs = 90000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  let res;
+  try {
+    res = await fetch(url, { ...options, signal: ctrl.signal });
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      throw new Error('请求超时，请检查网络后重试');
+    }
+    throw new Error(
+      '网络请求失败：请检查网络，或该服务不允许浏览器直连（跨域 CORS）。可改用支持浏览器直连的服务商，或按「部署说明」搭一个转发代理。'
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+
+  const raw = await res.text();
+  if (!res.ok) {
+    let msg = raw;
+    try {
+      const j = JSON.parse(raw);
+      msg = (j.error && (j.error.message || j.error)) || j.message || raw;
+    } catch (e) {
+      /* 非 JSON 错误体，保留原文 */
+    }
+    msg = String(msg).slice(0, 200);
+    if (res.status === 401) throw new Error('接口返回 401：API Key 无效或未填写（' + msg + '）');
+    if (res.status === 404) throw new Error('接口返回 404：地址或模型名不正确，请检查 Base URL 与模型名（' + msg + '）');
+    if (res.status === 429) throw new Error('接口返回 429：请求过于频繁或额度不足（' + msg + '）');
+    throw new Error('接口返回 ' + res.status + '：' + msg);
+  }
+  try {
+    return JSON.parse(raw);
+  } catch (e) {
+    throw new Error('接口返回的内容不是 JSON：' + raw.slice(0, 160));
+  }
+}
+
+function textConfig() {
+  const c = getSettings().text;
+  if (!String(c.apiKey || '').trim()) throw new Error('请先到「设置」填写文本模型的 API Key');
+  if (!String(c.model || '').trim()) throw new Error('请先到「设置」填写文本模型名称');
+  return { baseUrl: c.baseUrl, apiKey: String(c.apiKey).trim(), model: String(c.model).trim() };
+}
+
+function asrConfig() {
+  const s = getSettings();
+  const reuse = !!(s.asr && s.asr.reuseText);
+  const c = reuse ? s.text : s.asr;
+  if (!String(c.apiKey || '').trim()) {
+    throw new Error(
+      reuse
+        ? '已勾选“转写沿用文本模型配置”，但文本模型的 API Key 为空，请到「设置」填写'
+        : '请先到「设置」填写语音转写的 API Key'
+    );
+  }
+  if (!String(c.model || '').trim()) throw new Error('请先到「设置」填写语音转写模型名称');
+  return { baseUrl: c.baseUrl, apiKey: String(c.apiKey).trim(), model: String(c.model).trim() };
+}
+
+async function chat(messages, { temperature = 0.3, timeoutMs = 90000 } = {}) {
+  const c = textConfig();
+  const data = await requestJson(
+    chatUrl(c.baseUrl),
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + c.apiKey,
+      },
+      body: JSON.stringify({ model: c.model, messages, temperature, stream: false }),
+    },
+    timeoutMs
+  );
+  const content =
+    data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
+  if (!content || !String(content).trim()) throw new Error('模型没有返回内容，请重试');
+  return String(content).trim();
+}
+
+/** 本地时间 YYYY-MM-DD HH:mm */
+export function formatTime(value) {
+  const d = value instanceof Date ? value : new Date(value);
+  if (isNaN(d.getTime())) return '';
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/**
+ * AI 补齐润色：只整理用户选中的这条笔记的原始草稿，不传 AI 稿，避免反复改写
+ * @param {string} content 原始草稿
+ * @returns {Promise<string>} 优化后的正文
+ */
+export async function polishDraft(content) {
+  const text = String(content || '').trim();
+  if (!text) throw new Error('这条笔记没有文字内容，无法润色');
+  const out = await chat(
+    [
+      { role: 'system', content: POLISH_SYSTEM },
+      { role: 'user', content: '速记草稿：\n' + text },
+    ],
+    { temperature: 0.25, timeoutMs: 90000 }
+  );
+  // 个别模型会习惯性加“整理如下：”之类前缀，尽量只保留正文
+  return out.replace(/^```[a-z]*\s*/i, '').replace(/\s*```$/, '').trim();
+}
+
+function pickField(obj, keys) {
+  for (const k of keys) {
+    if (obj && Object.prototype.hasOwnProperty.call(obj, k)) return obj[k];
+  }
+  return undefined;
+}
+
+function toStringArray(v) {
+  if (Array.isArray(v)) {
+    return v
+      .map((x) => {
+        if (typeof x === 'string') return x;
+        if (x && typeof x === 'object') return x.text || x.content || x.title || x.item || JSON.stringify(x);
+        return x === null || x === undefined ? '' : String(x);
+      })
+      .map((s) => String(s).trim())
+      .filter(Boolean);
+  }
+  if (typeof v === 'string' && v.trim()) {
+    return v
+      .split(/\n+/)
+      .map((s) => s.replace(/^[-*•\d.、)\s]+/, '').trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function parseJsonLoose(text) {
+  let t = String(text || '').trim();
+  t = t.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  try {
+    const v = JSON.parse(t);
+    if (v && typeof v === 'object') return v;
+  } catch (e) {
+    /* 继续尝试截取 */
+  }
+  const start = t.indexOf('{');
+  const end = t.lastIndexOf('}');
+  if (start !== -1 && end > start) {
+    try {
+      const v = JSON.parse(t.slice(start, end + 1));
+      if (v && typeof v === 'object') return v;
+    } catch (e) {
+      /* 解析失败 */
+    }
+  }
+  return null;
+}
+
+/** 把一条笔记整理成给模型看的材料文本（原始草稿 + 各段录音转写） */
+function noteMaterial(note, index) {
+  const lines = [];
+  lines.push(`【材料 ${index}｜${note.tag || '笔记'}｜${formatTime(note.createdAt)}】`);
+  lines.push('原始速记：');
+  lines.push(String(note.content || '').trim() || '（无文字）');
+  const recs = Array.isArray(note.recordings) ? note.recordings : [];
+  recs.forEach((r, i) => {
+    const t = String((r && r.transcript) || '').trim();
+    if (t) {
+      lines.push(`录音${i + 1}转写：`);
+      lines.push(t);
+    }
+  });
+  return lines.join('\n');
+}
+
+/**
+ * 生成会议纪要
+ * @param {Array} notes 选中的笔记（含原始草稿、录音转写）
+ * @param {{time:string, attendees:string}} meta 时间与参会人
+ * @returns {Promise<{topics:string[], points:string[], todos:string[], conclusions:string[], partial:boolean}>}
+ */
+export async function generateMinutes(notes, meta) {
+  const list = (notes || []).filter(Boolean);
+  if (!list.length) throw new Error('请至少勾选一条笔记');
+  const material = list.map((n, i) => noteMaterial(n, i + 1)).join('\n\n');
+  const userMsg =
+    `会议时间：${meta && meta.time ? meta.time : '（未填写）'}\n` +
+    `参会人：${meta && meta.attendees ? meta.attendees : '（未填写）'}\n\n` +
+    `速记与录音转写材料：\n\n${material}`;
+
+  const out = await chat(
+    [
+      { role: 'system', content: MINUTES_SYSTEM },
+      { role: 'user', content: userMsg },
+    ],
+    { temperature: 0.2, timeoutMs: 120000 }
+  );
+
+  const obj = parseJsonLoose(out);
+  if (!obj) {
+    // 模型没有按 JSON 返回：退化为按行整理成“要点”，至少不丢内容
+    const lines = out
+      .split(/\n+/)
+      .map((s) => s.replace(/^[-*•\d.、)\s]+/, '').replace(/\*\*/g, '').trim())
+      .filter(Boolean);
+    return { topics: [], points: lines.length ? lines : [out], todos: [], conclusions: [], partial: true };
+  }
+
+  return {
+    topics: toStringArray(pickField(obj, ['topics', '议题'])),
+    points: toStringArray(pickField(obj, ['points', '要点'])),
+    todos: toStringArray(pickField(obj, ['todos', '待办事项', '待办'])),
+    conclusions: toStringArray(pickField(obj, ['conclusions', '结论'])),
+    partial: false,
+  };
+}
+
+/**
+ * 语音转文字：上传音频到 OpenAI 兼容的 /audio/transcriptions
+ * @param {Blob} blob 音频数据
+ * @param {string} filename 带扩展名的文件名，如 audio.m4a
+ * @returns {Promise<string>}
+ */
+export async function transcribeAudio(blob, filename) {
+  const c = asrConfig();
+  const fd = new FormData();
+  fd.append('file', blob, filename || 'audio.m4a');
+  fd.append('model', c.model);
+  const data = await requestJson(
+    asrUrl(c.baseUrl),
+    {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + c.apiKey },
+      body: fd,
+    },
+    180000
+  );
+
+  let text = '';
+  if (typeof data === 'string') text = data;
+  else if (data && typeof data.text === 'string') text = data.text;
+  else if (data && data.data && typeof data.data.text === 'string') text = data.data.text;
+  else if (data && Array.isArray(data.segments)) {
+    text = data.segments.map((s) => (s && s.text) || '').join('');
+  }
+  text = text.trim();
+  if (!text) throw new Error('转写接口没有返回文本，请检查转写模型是否支持语音识别');
+  return text;
+}
