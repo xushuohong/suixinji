@@ -1,5 +1,5 @@
 /* 个人随心记 Service Worker：只缓存本站静态资源，支持离线打开页面壳；不拦截 AI 接口等跨域请求 */
-const VERSION = 'v3';
+const VERSION = 'v5';
 const CACHE = 'sxj-' + VERSION;
 
 const ASSETS = [

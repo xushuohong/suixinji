@@ -1,7 +1,7 @@
 {
-  "name": "个人随心记",
+  "name": "随心记 · AI 备忘录",
   "short_name": "随心记",
-  "description": "开会、外出时随手记录零散想法与会议内容，支持 AI 补齐润色、录音转写、会议纪要、导出 Markdown。",
+  "description": "打开就写的极简备忘录：随手记下零散想法，点一下 AI 润色成通顺的话，原文永久保留，仅保存在本机。",
   "lang": "zh-CN",
   "dir": "ltr",
   "start_url": "./index.html",

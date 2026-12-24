@@ -36,6 +36,8 @@ const state = {
   recStarting: false,
   recSaving: false,
   recTarget: null, // { type:'page' } | { type:'note', noteId }
+  recToolsOpen: false, // 记录页的「录音转文字」折叠区是否展开
+  noteRecOpen: false, // 笔记详情里「录音与转写」可选区是否展开
   recTimer: null,
   pending: null, // 刚录完/上传的录音卡片 { noteId, recId }
   // 异步任务
@@ -236,9 +238,15 @@ function noteToMarkdown(note) {
   });
   if (note.aiText && note.aiText.trim()) {
     lines.push('');
-    lines.push('## AI 优化稿');
+    lines.push('## AI 润色稿');
     lines.push('');
     lines.push(note.aiText.trim());
+  }
+  if (note.memoryText && note.memoryText.trim()) {
+    lines.push('');
+    lines.push('## AI 回忆整理');
+    lines.push('');
+    lines.push(note.memoryText.trim());
   }
   lines.push('');
   return lines.join('\n');
@@ -297,7 +305,7 @@ function recPanelHtml() {
       <div class="rec-timer" id="rec-timer">${esc(fmtDur(recorder.elapsed()))}</div>
       <span class="muted"><span class="rec-dot"></span>录音中</span>
     </div>
-    <p class="warn mt12">录音中请保持本页面在前台、屏幕常亮。iPhone 上切到后台、锁屏或来电大概率会中断录音（已录到的部分会自动保存）。</p>
+    <p class="warn mt12">录音中请保持本页面在前台、屏幕常亮：iPhone 锁屏、切后台或来电会中断录音（已录部分会自动保存）。要锁屏录整段对话，请改用系统「语音备忘录」录完再回来导入。</p>
     <button class="btn primary block mt12" type="button" data-act="rec-stop">停止录音</button>
   </div>`;
 }
@@ -401,6 +409,7 @@ async function stopRecording(autoResult) {
       store.saveDraft(state.draft);
       state.recSaving = false;
       state.pending = { noteId: note.id, recId: audioId };
+      state.recToolsOpen = false;
       delete state.errors['asr:' + audioId];
       render();
       if (result.aborted) toast('录音被系统打断（如来电、切后台或锁屏），已保存中断前的内容', 3600);
@@ -439,7 +448,44 @@ async function runPolish(noteId) {
   }
   state.busy = null;
   render();
-  if (ok) toast('AI 优化完成：原稿与优化稿都已保存', 3000);
+  if (ok) {
+    toast('润色完成：原文与润色稿都已保存', 3000);
+    const el = document.querySelector('#view .block-body.ai');
+    if (el) el.scrollIntoView({ block: 'center' });
+  }
+}
+
+// ---------------- AI 对话回忆整理 ----------------
+async function runMemory(noteId) {
+  if (state.busy) {
+    toast('正在处理中，请稍候');
+    return;
+  }
+  const note = store.getNote(noteId);
+  if (!note) return;
+  const hasMaterial =
+    !!String(note.content || '').trim() ||
+    (note.recordings || []).some((r) => String((r && r.transcript) || '').trim());
+  if (!hasMaterial) {
+    state.errors.memory = '这条笔记既没有文字，也没有录音转写，无法整理';
+    render();
+    return;
+  }
+  delete state.errors.memory;
+  state.busy = 'memory:' + noteId;
+  render();
+  let ok = false;
+  try {
+    const out = await api.organizeMemory(note);
+    store.updateNote(noteId, { memoryText: out });
+    ok = true;
+  } catch (e) {
+    state.errors.memory = e.message || String(e);
+  }
+  state.busy = null;
+  render();
+  if (ok) toast('对话回忆记录已生成并保存', 3000);
+  return ok;
 }
 
 // ---------------- 语音转写 ----------------
@@ -526,7 +572,7 @@ function filteredNotes() {
     .filter((n) => tag === '全部' || n.tag === tag)
     .filter((n) => {
       if (!q) return true;
-      const hay = [n.content || '', n.aiText || '', ...(n.recordings || []).map((r) => r.transcript || '')]
+      const hay = [n.content || '', n.aiText || '', n.memoryText || '', ...(n.recordings || []).map((r) => r.transcript || '')]
         .join('\n')
         .toLowerCase();
       return hay.includes(q);
@@ -537,7 +583,7 @@ function notesListHtml() {
   const list = filteredNotes();
   if (!list.length) {
     const hasAny = store.getNotes().length > 0;
-    return `<div class="empty">${hasAny ? '没有匹配的笔记' : '还没有笔记<br>到「记录」页写下第一条吧'}</div>`;
+    return `<div class="empty">${hasAny ? '没有匹配的笔记' : '还没有笔记<br>打开「记录」写下第一条吧'}</div>`;
   }
   return list
     .map((n) => {
@@ -546,13 +592,19 @@ function notesListHtml() {
       const hasText = !!String(n.content || '').trim();
       const preview = hasText ? n.content : recs.length ? '（录音笔记，暂无文字）' : '（空白笔记）';
       const badges = [];
-      if (n.aiText) badges.push('<span class="badge ai">AI 优化稿</span>');
+      if (n.aiText) badges.push('<span class="badge ai">已润色</span>');
       if (recs.length) badges.push(`<span class="badge">录音 ${recs.length}</span>`);
       if (hasTranscript) badges.push('<span class="badge">转写</span>');
+      // 列表里直接给最快的动作：没润色的点一下「AI 润色」，已润色的点一下「复制润色稿」
+      const quick = hasText
+        ? n.aiText
+          ? `<button class="btn small" type="button" data-act="quick-copy-ai" data-id="${escAttr(n.id)}">复制润色稿</button>`
+          : `<button class="btn small" type="button" data-act="quick-polish" data-id="${escAttr(n.id)}">AI 润色</button>`
+        : '';
       return `<div class="note-item" data-act="open-note" data-id="${escAttr(n.id)}">
         <div class="note-top"><span class="pill">${esc(n.tag || '笔记')}</span><span class="note-time">${esc(fmtClock(n.createdAt))}</span></div>
         <div class="note-preview${hasText ? '' : ' placeholder'}">${esc(preview)}</div>
-        ${badges.length ? `<div class="note-meta">${badges.join('')}</div>` : ''}
+        ${badges.length || quick ? `<div class="note-foot"><div class="note-meta">${badges.join('')}</div>${quick}</div>` : ''}
       </div>`;
     })
     .join('');
@@ -579,9 +631,23 @@ function renderNoteDetail(id) {
   const note = store.getNote(id);
   if (!note) return `<div class="empty">这条笔记不存在或已被删除</div>`;
 
-  const editing = state.editingNote && state.editDraft;
-  let html = '';
+  if (state.editingNote && state.editDraft) {
+    const tagChips = store.TAGS.map(
+      (t) => `<button type="button" class="chip${state.editDraft.tag === t ? ' active' : ''}" data-act="edit-tag" data-tag="${t}">${t}</button>`
+    ).join('');
+    return `<div class="mt8">
+      <label class="field-label">标签</label>
+      <div class="chips">${tagChips}</div>
+      <label class="field-label mt12" for="edit-content">原始草稿（手动修改；润色稿和转写不会被动到）</label>
+      <textarea id="edit-content" rows="9">${esc(state.editDraft.content)}</textarea>
+      <div class="row mt12">
+        <button class="btn primary" type="button" data-act="note-edit-save">保存修改</button>
+        <button class="btn" type="button" data-act="note-edit-cancel">取消</button>
+      </div>
+    </div>`;
+  }
 
+  let html = '';
   if (state.recActive && state.recTarget && state.recTarget.type === 'note' && state.recTarget.noteId === id) {
     html += recPanelHtml();
   } else if (state.recSaving) {
@@ -592,83 +658,100 @@ function renderNoteDetail(id) {
   }
   if (state.errors.rec) html += `<div class="error">${esc(state.errors.rec)}</div>`;
 
-  if (editing) {
-    const tagChips = store.TAGS.map(
-      (t) => `<button type="button" class="chip${state.editDraft.tag === t ? ' active' : ''}" data-act="edit-tag" data-tag="${t}">${t}</button>`
-    ).join('');
-    html += `<div class="mt8">
-      <label class="field-label">标签</label>
-      <div class="chips">${tagChips}</div>
-      <label class="field-label mt12" for="edit-content">原始草稿（手动修改；AI 优化稿和转写不会被动到）</label>
-      <textarea id="edit-content" rows="9">${esc(state.editDraft.content)}</textarea>
-      <div class="row mt12">
-        <button class="btn primary" type="button" data-act="note-edit-save">保存修改</button>
-        <button class="btn" type="button" data-act="note-edit-cancel">取消</button>
-      </div>
-    </div>`;
-    return html;
-  }
-
-  // 原始草稿
-  html += `<div class="block" style="margin-top:4px;padding-top:0;border-top:0">
+  // 1. 原始草稿（永久保留，可手动编辑）
+  html += `<div class="block first">
     <div class="block-title"><span>原始草稿</span><span class="pill">${esc(note.tag || '笔记')}</span></div>
     ${String(note.content || '').trim() ? `<p class="note-text">${esc(note.content)}</p>` : `<p class="note-text placeholder">（无文字草稿）</p>`}
     <div class="row mt12">
-      ${state.recActive ? '' : `<button class="btn small" type="button" data-act="note-record" data-id="${escAttr(note.id)}">添加录音</button>`}
       <button class="btn small" type="button" data-act="note-open-edit" data-id="${escAttr(note.id)}">编辑草稿</button>
     </div>
   </div>`;
 
-  // 录音与转写
-  const recs = note.recordings || [];
-  if (recs.length) {
-    html += `<div class="block"><div class="block-title"><span>录音与转写（${recs.length}）</span></div>`;
-    recs.forEach((r, i) => {
-      const key = 'asr:' + r.id;
-      const busy = state.busy === key;
-      const err = state.errors[key];
-      const dur = r.duration ? fmtDur(r.duration) : '时长未知';
-      html += `<div class="rec-item">
-        <div class="rec-item-head"><span>录音 ${i + 1} · ${dur} · ${fmtSize(r.size || 0)}</span><span class="muted">${esc(fmtClock(r.createdAt))}</span></div>
-        <audio controls preload="none" data-audio-id="${escAttr(r.id)}"></audio>
-        <div class="row mt8">
-          <button class="btn small${r.transcript ? '' : ' primary'}" type="button" data-act="asr" data-note="${escAttr(note.id)}" data-rec="${escAttr(r.id)}"${busy ? ' disabled' : ''}>${busy ? '转写中…' : r.transcript ? '重新转写' : '转写为文字'}</button>
-          <button class="btn small danger" type="button" data-act="rec-delete" data-note="${escAttr(note.id)}" data-rec="${escAttr(r.id)}"${busy ? ' disabled' : ''}>删除录音</button>
-        </div>
-        ${err ? `<div class="error">${esc(err)}</div>` : ''}
-        ${r.transcript ? `<p class="transcript">${esc(r.transcript)}</p>` : `<p class="hint">尚未转写。转写文本会追加显示在这里，不改动原始草稿。</p>`}
-      </div>`;
-    });
-    html += `</div>`;
-  }
-
-  // AI 优化稿
+  // 2. AI 润色稿（紧挨原文，一键复制）
   const polishing = state.busy === 'polish:' + note.id;
   const perr = state.errors.polish;
+  const hasText = !!String(note.content || '').trim();
   html += `<div class="block">
-    <div class="block-title"><span>AI 优化稿</span>${note.aiText ? '<span class="badge ai">不改原意 · 已保存</span>' : ''}</div>`;
+    <div class="block-title"><span>AI 润色稿</span>${note.aiText ? '<span class="badge ai">不改原意 · 已保存</span>' : ''}</div>`;
   if (polishing) {
-    html += `<div class="block-body"><p class="muted" style="margin:0">AI 正在补齐润色，请稍候…</p></div>`;
+    html += `<div class="block-body"><p class="muted" style="margin:0">AI 正在润色，请稍候…</p></div>`;
   } else if (note.aiText) {
     html += `<div class="block-body ai"><p class="note-text">${esc(note.aiText)}</p></div>`;
   } else {
-    html += `<div class="block-body"><p class="muted" style="margin:0">还没有优化稿。点下方按钮，AI 会在保留原意的前提下补全语句、理顺逻辑、修正语病。</p></div>`;
+    html += `<div class="block-body"><p class="muted" style="margin:0">还没有润色稿。点下方按钮，AI 会补全语句、理顺逻辑、修正语病，不改原意。</p></div>`;
   }
   if (perr) html += `<div class="error">${esc(perr)}</div>`;
   html += `<div class="row mt12">
-      <button class="btn${note.aiText ? '' : ' primary'}" type="button" data-act="polish" data-id="${escAttr(note.id)}"${polishing || !String(note.content || '').trim() ? ' disabled' : ''}>${polishing ? '生成中…' : note.aiText ? '重新优化' : 'AI 补齐润色'}</button>
-      ${note.aiText ? `<button class="btn" type="button" data-act="note-copy-ai" data-id="${escAttr(note.id)}">复制优化稿</button>` : ''}
+      ${
+        note.aiText
+          ? `<button class="btn primary" type="button" data-act="note-copy-ai" data-id="${escAttr(note.id)}">复制润色稿</button>
+      <button class="btn" type="button" data-act="polish" data-id="${escAttr(note.id)}"${polishing ? ' disabled' : ''}>${polishing ? '生成中…' : '重新润色'}</button>`
+          : `<button class="btn primary" type="button" data-act="polish" data-id="${escAttr(note.id)}"${polishing || !hasText ? ' disabled' : ''}>${polishing ? '生成中…' : 'AI 补齐润色'}</button>`
+      }
     </div>
-    <p class="hint">原始草稿与 AI 优化稿同时保存、分开显示；对优化稿不满意可重新生成，原文不会被覆盖。${String(note.content || '').trim() ? '' : '（原始草稿为空时无法润色）'}</p>
+    <p class="hint">原文与润色稿同时保存、分开显示；对润色稿不满意可重新生成，原文不会被覆盖。${hasText ? '' : '（原始草稿为空时无法润色）'}</p>
   </div>`;
 
-  // 底部操作
+  // 3. 录音与转写（可选，放在文字之后；没有录音时收起，保持备忘录的简洁）
+  const recs = note.recordings || [];
+  if (!recs.length && !state.noteRecOpen) {
+    html += `<div class="block"><div class="row between"><span class="muted">没有录音</span><button class="btn link" type="button" data-act="toggle-note-rec">录音与转写（可选）</button></div></div>`;
+  } else {
+  html += `<div class="block">
+    <div class="block-title"><span>录音与转写${recs.length ? `（${recs.length}）` : ''}</span><span class="muted">可选</span></div>`;
+  if (!recs.length) {
+    html += `<p class="muted" style="margin:0 0 8px">没有录音。只写文字就不需要它；需要时可用系统「语音备忘录」录完，到「记录」页导入音频转文字，或在下面直接添加录音。</p>`;
+  }
+  recs.forEach((r, i) => {
+    const key = 'asr:' + r.id;
+    const busy = state.busy === key;
+    const err = state.errors[key];
+    const dur = r.duration ? fmtDur(r.duration) : '时长未知';
+    html += `<div class="rec-item">
+      <div class="rec-item-head"><span>录音 ${i + 1} · ${dur} · ${fmtSize(r.size || 0)}</span><span class="muted">${esc(fmtClock(r.createdAt))}</span></div>
+      <audio controls preload="none" data-audio-id="${escAttr(r.id)}"></audio>
+      <div class="row mt8">
+        <button class="btn small${r.transcript ? '' : ' primary'}" type="button" data-act="asr" data-note="${escAttr(note.id)}" data-rec="${escAttr(r.id)}"${busy ? ' disabled' : ''}>${busy ? '转写中…' : r.transcript ? '重新转写' : '转写为文字'}</button>
+        <button class="btn small danger" type="button" data-act="rec-delete" data-note="${escAttr(note.id)}" data-rec="${escAttr(r.id)}"${busy ? ' disabled' : ''}>删除录音</button>
+      </div>
+      ${err ? `<div class="error">${esc(err)}</div>` : ''}
+      ${r.transcript ? `<p class="transcript">${esc(r.transcript)}</p>` : `<p class="hint">尚未转写。转写文本会显示在这里，不改动原始草稿。</p>`}
+    </div>`;
+  });
+  html += `<div class="row mt12">
+      ${state.recActive ? '' : `<button class="btn small" type="button" data-act="note-record" data-id="${escAttr(note.id)}">添加录音</button>`}
+    </div>
+  </div>`;
+  }
+
+  // 4. AI 回忆整理（把草稿 + 全部录音转写合成一段可复述的记录）
+  const memoryBusy = state.busy === 'memory:' + note.id;
+  const merr = state.errors.memory;
+  const hasMemoryMaterial = hasText || recs.some((r) => String((r && r.transcript) || '').trim());
+  html += `<div class="block">
+    <div class="block-title"><span>AI 回忆整理</span>${note.memoryText ? '<span class="badge ai">已保存</span>' : ''}</div>`;
+  if (memoryBusy) {
+    html += `<div class="block-body"><p class="muted" style="margin:0">AI 正在把草稿和录音转写整理成对话回忆记录，内容多时需要等一会儿…</p></div>`;
+  } else if (note.memoryText) {
+    html += `<div class="block-body ai"><p class="note-text">${esc(note.memoryText)}</p></div>`;
+  } else {
+    html += `<div class="block-body"><p class="muted" style="margin:0">把原始草稿和所有录音转写合起来，整理成一段对话回忆：概要、聊了什么、对方说的、我说的、关键信息、待办约定，再给出一段第一人称的复述，方便你回忆和转述。</p></div>`;
+  }
+  if (merr) html += `<div class="error">${esc(merr)}</div>`;
+  html += `<div class="row mt12">
+      <button class="btn${note.memoryText ? '' : ' primary'}" type="button" data-act="memory" data-id="${escAttr(note.id)}"${memoryBusy || !hasMemoryMaterial ? ' disabled' : ''}>${memoryBusy ? '整理中…' : note.memoryText ? '重新整理' : 'AI 整理成回忆记录'}</button>
+      ${note.memoryText ? `<button class="btn" type="button" data-act="note-copy-memory" data-id="${escAttr(note.id)}">复制回忆记录</button>` : ''}
+    </div>
+    <p class="hint">基于草稿 + 全部录音转写生成，结果单独保存，不会改动原始草稿、润色稿和转写；对结果不满意可以重新整理。${hasMemoryMaterial ? '' : '（需要先有文字草稿或录音转写）'}</p>
+  </div>`;
+
+  // 5. 底部操作
   html += `<div class="row mt24">
       <button class="btn" type="button" data-act="note-export" data-id="${escAttr(note.id)}">导出 Markdown</button>
       <button class="btn" type="button" data-act="note-copy" data-id="${escAttr(note.id)}">复制 Markdown</button>
       <button class="btn danger" type="button" data-act="note-delete" data-id="${escAttr(note.id)}">删除笔记</button>
     </div>
-    <p class="hint">重要内容请及时导出 Markdown，或到「设置」导出备份；数据只保存在本机。</p>`;
+    <p class="hint">数据只保存在本机，清除浏览器数据会丢失。重要内容请及时导出 Markdown，或到「设置」导出备份。</p>`;
   return html;
 }
 
@@ -705,6 +788,7 @@ function openNote(id) {
   state.sub = { type: 'note', id };
   state.editingNote = false;
   state.editDraft = null;
+  state.noteRecOpen = false;
   state.errors = {};
   pushHistory();
   render();
@@ -736,8 +820,9 @@ function pendingHtml() {
   } else if (err) {
     html += `<div class="error">${esc(err)}</div>`;
   }
+  const memBusy = state.busy === 'memory:' + p.noteId;
   html += `<div class="row mt12">
-      ${transcript ? '' : `<button class="btn primary" type="button" data-act="pending-asr"${busy ? ' disabled' : ''}>${busy ? '转写中…' : err ? '重试转写' : '转写这段录音'}</button>`}
+      ${transcript ? `<button class="btn primary" type="button" data-act="pending-memory"${memBusy ? ' disabled' : ''}>${memBusy ? '整理中…' : 'AI 整理成回忆记录'}</button>` : `<button class="btn primary" type="button" data-act="pending-asr"${busy ? ' disabled' : ''}>${busy ? '转写中…' : err ? '重试转写' : '转写这段录音'}</button>`}
       <button class="btn" type="button" data-act="pending-open">查看笔记</button>
       <button class="btn link" type="button" data-act="pending-dismiss">收起</button>
     </div>`;
@@ -754,29 +839,38 @@ function renderRecord() {
   ).join('');
 
   let html = `<div class="chips" role="group" aria-label="笔记标签">${tagChips}</div>
-    <textarea id="draft" class="mt12" rows="7" placeholder="随手写，不用通顺，不用完整……&#10;（输入内容自动暂存，不会丢）">${esc(state.draft.content)}</textarea>`;
+    <textarea id="draft" class="mt12" rows="7" placeholder="随手写，不用通顺、不用完整……&#10;写完点「AI 润色并保存」，原文永久保留" autocomplete="off">${esc(state.draft.content)}</textarea>
+    <div class="row mt12">
+      <button class="btn primary grow" type="button" data-act="save-polish">AI 润色并保存</button>
+      <button class="btn" type="button" data-act="save-note">只保存原文</button>
+    </div>
+    <p class="hint">原文与润色稿分开保存，润色只补全语句、理顺逻辑、修正语病，不改原意、不覆盖原文。输入内容会自动暂存。</p>`;
 
+  // 录音 / 导入音频转文字：可选功能，默认收起，不打扰「打开就写」
   if (state.recActive && state.recTarget && state.recTarget.type === 'page') {
     html += recPanelHtml();
   } else if (state.recSaving) {
     html += `<div class="card"><p class="muted" style="margin:0">正在保存录音…</p></div>`;
-  } else {
-    html += `<div class="row mt12">
-      <button class="btn primary grow" type="button" data-act="save-note">保存笔记</button>
-      <button class="btn grow" type="button" data-act="rec-start"${state.recStarting ? ' disabled' : ''}>${state.recStarting ? '等待麦克风授权…' : '开始录音'}</button>
+  } else if (state.recToolsOpen) {
+    html += `<div class="card" id="rec-tools">
+      <div class="row">
+        <button class="btn grow" type="button" data-act="rec-start"${state.recStarting ? ' disabled' : ''}>${state.recStarting ? '等待麦克风授权…' : '录一段音'}</button>
+        <button class="btn grow" type="button" data-act="upload-audio">导入音频转文字</button>
+      </div>
+      <p class="hint">网页录音时若 iPhone 锁屏、切后台或来电会中断（已录到的部分会自动保存）。要锁屏录整段对话：用系统「语音备忘录」录完 → 分享「存储到文件」→ 回来点「导入音频转文字」。录音前请确认现场允许录音。</p>
+      <input type="file" id="audio-file" class="visually-hidden" accept="audio/*,.m4a,.mp3,.wav,.aac,.webm,.ogg,.amr,.flac" tabindex="-1" aria-hidden="true">
     </div>`;
+  } else if (state.errors.rec) {
+    html += `<div class="error">${esc(state.errors.rec)}</div>`;
   }
-
-  html += `<div class="row mt12">
-      <button class="btn link" type="button" data-act="upload-audio">上传音频文件转写</button>
-      <span class="muted">·</span>
-      <button class="btn link" type="button" data-act="go-notes">查看全部笔记</button>
-    </div>
-    <input type="file" id="audio-file" class="visually-hidden" accept="audio/*,.m4a,.mp3,.wav,.aac,.webm,.ogg,.amr,.flac" tabindex="-1" aria-hidden="true">`;
 
   html += pendingHtml();
 
-  html += `<p class="hint">录音只保存在本机。iPhone 切到后台或锁屏可能中断录音，录音时请保持本页在前台；如在线转写不可用，可用上面的「上传音频文件转写」。录音前请确认现场允许录音。</p>`;
+  html += `<div class="row mt12">
+      <button class="btn link" type="button" data-act="toggle-rec" aria-expanded="${state.recToolsOpen ? 'true' : 'false'}">${state.recToolsOpen ? '收起录音转文字' : '录音转文字（可选）'}</button>
+      <span class="muted">·</span>
+      <button class="btn link" type="button" data-act="go-notes">全部笔记 ›</button>
+    </div>`;
   return html;
 }
 
@@ -790,7 +884,32 @@ function saveDraftAsNote() {
   state.draft = { content: '', tag: state.draft.tag };
   store.saveDraft(state.draft);
   render();
-  toast('已保存到笔记');
+  const ta = document.getElementById('draft');
+  if (ta) ta.focus({ preventScroll: true });
+  toast('原文已保存，可以接着写下一条');
+}
+
+// 主流程：写完一键润色并保存（原文不覆盖，润色稿出来后直接可复制）
+async function saveAndPolish() {
+  if (state.busy) {
+    toast('正在处理中，请稍候');
+    return;
+  }
+  const content = state.draft.content;
+  if (!content.trim()) {
+    toast('先写点内容，再点「AI 润色并保存」');
+    return;
+  }
+  const note = store.addNote({ content, tag: state.draft.tag });
+  state.draft = { content: '', tag: state.draft.tag };
+  store.saveDraft(state.draft);
+  state.sub = { type: 'note', id: note.id };
+  state.editingNote = false;
+  state.editDraft = null;
+  state.errors = {};
+  pushHistory();
+  window.scrollTo(0, 0);
+  await runPolish(note.id);
 }
 
 // ---------------- 会议页 ----------------
@@ -800,7 +919,7 @@ function pickRowHtml(n) {
   const hasText = !!String(n.content || '').trim();
   let badgeText = '';
   if (recs.length) badgeText = `录音 ${recs.length}${hasT ? ' · 含转写' : ''}`;
-  else if (n.aiText) badgeText = '有 AI 优化稿';
+  else if (n.aiText) badgeText = '有 AI 润色稿';
   return `<label class="pick-row">
     <input type="checkbox" data-pick-note="${escAttr(n.id)}"${state.minuteSel.has(n.id) ? ' checked' : ''}>
     <span class="pick-main">
@@ -1118,7 +1237,7 @@ function renderSettings() {
     </div>
     <div class="set-title">关于</div>
     <div class="card" style="margin-top:8px">
-      <p class="muted" style="margin:0;line-height:1.75">个人随心记 · 本地优先 PWA<br>所有笔记、纪要、录音仅保存在这台设备的浏览器中，不上传任何服务器（AI 润色、转写时才会把对应文字/音频发给你配置的模型服务）。<br>录音前请确认现场允许录音，遵守所在场所的合规要求。</p>
+      <p class="muted" style="margin:0;line-height:1.75">随心记 · AI 备忘录（本地优先 PWA）<br>所有笔记、纪要、录音仅保存在这台设备的浏览器中，不上传任何服务器（AI 润色、转写时才会把对应文字/音频发给你配置的模型服务）。<br>录音前请确认现场允许录音，遵守所在场所的合规要求。</p>
     </div>`;
 }
 
@@ -1224,7 +1343,7 @@ function renderTopbar() {
     title.textContent = state.sub.type === 'note' ? '笔记详情' : '会议纪要';
   } else {
     back.classList.add('hidden');
-    title.textContent = { record: '个人随心记', notes: '笔记', minutes: '会议', settings: '设置' }[state.tab] || '个人随心记';
+    title.textContent = { record: '随心记 · 备忘录', notes: '笔记', minutes: '会议', settings: '设置' }[state.tab] || '随心记';
   }
   const activeTab = state.sub ? (state.sub.type === 'note' ? 'notes' : 'minutes') : state.tab;
   document.querySelectorAll('#tabbar button[data-tab]').forEach((b) => {
@@ -1268,6 +1387,17 @@ async function handleAction(act, el) {
     case 'save-note':
       saveDraftAsNote();
       return;
+    case 'save-polish':
+      await saveAndPolish();
+      return;
+    case 'toggle-rec':
+      state.recToolsOpen = !state.recToolsOpen;
+      render();
+      return;
+    case 'toggle-note-rec':
+      state.noteRecOpen = !state.noteRecOpen;
+      render();
+      return;
     case 'rec-start':
       await startRecording({ type: 'page' });
       return;
@@ -1287,6 +1417,17 @@ async function handleAction(act, el) {
       return;
     case 'pending-asr': {
       if (state.pending) await runTranscribe(state.pending.noteId, state.pending.recId);
+      return;
+    }
+    case 'pending-memory': {
+      if (!state.pending) return;
+      const pid = state.pending.noteId;
+      const ok = await runMemory(pid);
+      const fresh = store.getNote(pid);
+      if (ok && fresh) {
+        state.pending = null;
+        openNote(pid);
+      }
       return;
     }
     case 'pending-open': {
@@ -1349,8 +1490,23 @@ async function handleAction(act, el) {
       state.editDraft = null;
       render();
       return;
+    case 'quick-polish': {
+      await runPolish(el.dataset.id);
+      if (state.errors.polish) toast(state.errors.polish, 4000);
+      return;
+    }
+    case 'quick-copy-ai': {
+      const n = store.getNote(el.dataset.id);
+      if (!n || !n.aiText) return;
+      const ok = await copyText(n.aiText);
+      toast(ok ? '润色稿已复制' : '复制失败，请长按文字手动复制');
+      return;
+    }
     case 'polish':
       await runPolish(el.dataset.id);
+      return;
+    case 'memory':
+      await runMemory(el.dataset.id);
       return;
     case 'asr':
       await runTranscribe(el.dataset.note, el.dataset.rec);
@@ -1374,7 +1530,14 @@ async function handleAction(act, el) {
       const n = store.getNote(el.dataset.id);
       if (!n || !n.aiText) return;
       const ok = await copyText(n.aiText);
-      toast(ok ? '优化稿已复制' : '复制失败，请长按文字手动复制');
+      toast(ok ? '润色稿已复制' : '复制失败，请长按文字手动复制');
+      return;
+    }
+    case 'note-copy-memory': {
+      const n = store.getNote(el.dataset.id);
+      if (!n || !n.memoryText) return;
+      const ok = await copyText(n.memoryText);
+      toast(ok ? '回忆记录已复制' : '复制失败，请长按文字手动复制');
       return;
     }
     case 'note-export': {

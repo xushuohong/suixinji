@@ -472,11 +472,23 @@ select:focus {
   color: #aaaaaa;
 }
 
+.note-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+}
+
 .note-meta {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
   margin-top: 6px;
+}
+
+.note-foot .note-meta {
+  margin-top: 0;
 }
 
 .pill {
@@ -529,6 +541,12 @@ select:focus {
   margin-top: 18px;
   padding-top: 14px;
   border-top: 1px solid #f0f0f0;
+}
+
+.block.first {
+  margin-top: 4px;
+  padding-top: 0;
+  border-top: 0;
 }
 
 .block-title {

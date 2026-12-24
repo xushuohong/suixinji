@@ -148,12 +148,12 @@ export function getDraft() {
   const d = read(LS_DRAFT, null);
   return {
     content: d && typeof d.content === 'string' ? d.content : '',
-    tag: d && TAGS.includes(d.tag) ? d.tag : '会议',
+    tag: d && TAGS.includes(d.tag) ? d.tag : '随手记',
   };
 }
 
 export function saveDraft(draft) {
-  write(LS_DRAFT, { content: draft.content || '', tag: draft.tag || '会议' });
+  write(LS_DRAFT, { content: draft.content || '', tag: draft.tag || '随手记' });
 }
 
 // ---------- 备份 ----------

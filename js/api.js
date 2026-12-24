@@ -18,6 +18,31 @@ const MINUTES_SYSTEM = `你是会议纪要整理助手。请仅依据用户提�
 - conclusions：形成的结论或决定，没有明确结论时输出空数组；
 - 每一项都是字符串，不要嵌套对象。`;
 
+const MEMORY_SYSTEM = `你是「对话回忆记录」整理助手。用户在和别人交流时会录音并转成文字，也可能自己写了几句速记。请仅依据给定材料，整理成一份方便日后回忆和向别人复述的记录，不得编造材料里没有的事实、人名、数字、时间或承诺。
+直接输出 Markdown 正文，不要代码块，不要额外解释。按下面顺序输出各节（没有内容的节写「材料未提及」或按说明省略）：
+## 一句话概要
+用一句话说清这次交流的主题和结果。
+## 复述版（第一人称）
+把这次交流写成一段连贯、自然的第一人称复述，像事后讲给朋友听：保留全部信息，不添油加醋，口语化但通顺。
+## 聊了什么
+- 按话题分条列出讨论的内容。
+## 对方说的
+- 对方表达的观点、信息、需求或态度。
+## 我说的
+- 我表达的观点、承诺或询问。
+## 关键信息
+- 人名、地点、数字、时间、约定等；没有就写「材料未提及」。
+## 待办与约定
+- 需要跟进的事和约定；没有就写「材料未提及」。
+## 回忆线索
+- 材料里含糊、可能听错或没说完的地方，提醒我回忆核对；没有可省略。
+要求：
+- 录音转写可能有错别字、口语重复、没标说话人，请按上下文合理判断，拿不准的地方明确标出，不要下结论；
+- 不要自行推算或补充材料里没说的具体日期、星期、金额、数量：材料说「下周」就写「下周」；
+- 口语转书面，去掉「嗯、啊、那个、就是说」等口头禅；
+- 难以区分「我说」和「对方说」时，按上下文推断，实在无法区分就统一放进「聊了什么」；
+- 全文使用简体中文。`;
+
 function trimBase(baseUrl) {
   return String(baseUrl || '').trim().replace(/\/+$/, '');
 }
@@ -248,6 +273,40 @@ export async function generateMinutes(notes, meta) {
     conclusions: toStringArray(pickField(obj, ['conclusions', '结论'])),
     partial: false,
   };
+}
+
+/**
+ * 对话回忆整理：把一条笔记的原始草稿 + 各段录音转写，整理成结构化的回忆记录
+ * @param {{content?:string, recordings?:Array, createdAt?:string, tag?:string}} note
+ * @returns {Promise<string>} Markdown 正文
+ */
+export async function organizeMemory(note) {
+  const n = note || {};
+  const lines = [];
+  lines.push(`记录时间：${formatTime(n.createdAt || new Date())}`);
+  lines.push('');
+  const content = String(n.content || '').trim();
+  lines.push('【我随手写的速记】');
+  lines.push(content || '（无）');
+  const recs = Array.isArray(n.recordings) ? n.recordings : [];
+  let idx = 0;
+  recs.forEach((r) => {
+    const t = String((r && r.transcript) || '').trim();
+    if (!t) return;
+    idx += 1;
+    lines.push('');
+    lines.push(`【录音转写 ${idx}】`);
+    lines.push(t);
+  });
+  if (!content && idx === 0) throw new Error('这条笔记既没有文字，也没有录音转写，无法整理');
+  const out = await chat(
+    [
+      { role: 'system', content: MEMORY_SYSTEM },
+      { role: 'user', content: lines.join('\n') },
+    ],
+    { temperature: 0.2, timeoutMs: 150000 }
+  );
+  return out.replace(/^```[a-z]*\s*/i, '').replace(/\s*```$/, '').trim();
 }
 
 /**
