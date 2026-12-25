@@ -20,7 +20,7 @@ const { formatTime } = api;
 const $ = (sel, root = document) => root.querySelector(sel);
 
 // 应用版本（与 version.json、sw.js 的 VERSION 对应；发版时一起加 1）
-const APP_VERSION = '11';
+const APP_VERSION = '12';
 
 // ---------------- 常量 ----------------
 const TEXT_PRESETS = [
@@ -2761,7 +2761,6 @@ $('#tabbar').addEventListener('click', (e) => {
   state.errors = {};
   render();
   window.scrollTo(0, 0);
-  if (tab === 'record') focusDraft();
 });
 
 window.addEventListener('popstate', () => {
@@ -2855,19 +2854,7 @@ async function checkRemoteVersion(force) {
   }
 }
 
-// ---------------- 键盘适配 / 自动聚焦 ----------------
-/** 记录页自动聚焦草稿框（在用户点击标签的手势里调用，iOS 才会弹键盘） */
-function focusDraft() {
-  if (state.recActive) return;
-  const ta = document.getElementById('draft');
-  if (!ta) return;
-  try {
-    ta.focus({ preventScroll: true });
-  } catch (e) {
-    ta.focus();
-  }
-}
-
+// ---------------- 键盘适配 ----------------
 /** iOS 键盘弹起时可视区域变矮：算出被键盘占掉的高度写到 --kb，底部标签栏、提示、撤销条一起抬到键盘上方 */
 function syncKeyboard() {
   const vv = window.visualViewport;
