@@ -43,6 +43,17 @@ const MEMORY_SYSTEM = `你是「对话回忆记录」整理助手。用户在和
 - 难以区分「我说」和「对方说」时，按上下文推断，实在无法区分就统一放进「聊了什么」；
 - 全文使用简体中文。`;
 
+const TODOS_SYSTEM = `你是待办抽取助手。用户给你一段笔记（速记原文或润色后的文字），请把其中明确需要去办的事抽成待办清单。
+严格只输出一个 JSON 数组，不要输出解释文字，不要使用代码块。格式如下：
+[{"text":"待办内容","due":"YYYY-MM-DDTHH:mm"}]
+要求：
+- 只抽取材料里真实存在、需要去做的动作；没有明确待办时输出 []；
+- text 不超过 40 个字，保留材料里写明的人名、对象、地点，不得编造材料里没有的人名、数字或承诺；
+- due：只有材料明确提到时间时才填写，按用户给的当前时间换算成 24 小时制的本地时间 YYYY-MM-DDTHH:mm；
+- 只提到日期没提到时刻时按当天 09:00；说「周五前」「月底前」这类期限时按那一天 09:00；
+- 只给「下周」「过几天」「尽快」这类模糊说法，或完全没提时间时，due 填 ""，不要自己推算日期；
+- 最多 8 条。`;
+
 function trimBase(baseUrl) {
   return String(baseUrl || '').trim().replace(/\/+$/, '');
 }
@@ -273,6 +284,71 @@ export async function generateMinutes(notes, meta) {
     conclusions: toStringArray(pickField(obj, ['conclusions', '结论'])),
     partial: false,
   };
+}
+
+function weekdayCn(d) {
+  return '日一二三四五六'[d.getDay()];
+}
+
+/** 从模型输出里取待办数组（容忍代码块、前后说明文字、外层对象） */
+function parseTodoArray(out) {
+  let t = String(out || '').trim();
+  t = t.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  let v = null;
+  try {
+    v = JSON.parse(t);
+  } catch (e) {
+    const s = t.indexOf('[');
+    const e2 = t.lastIndexOf(']');
+    if (s !== -1 && e2 > s) {
+      try {
+        v = JSON.parse(t.slice(s, e2 + 1));
+      } catch (err) {
+        /* 解析失败 */
+      }
+    }
+  }
+  if (!v) return null;
+  if (Array.isArray(v)) return v;
+  if (v && typeof v === 'object') {
+    const arr = pickField(v, ['todos', 'items', 'list', '待办']);
+    if (Array.isArray(arr)) return arr;
+  }
+  return null;
+}
+
+/**
+ * 从一段文字里抽取待办（文本模型）
+ * @param {string} text 润色稿或原始草稿
+ * @returns {Promise<Array<{text:string, due:string}>>} due 为 YYYY-MM-DDTHH:mm 或 ''
+ */
+export async function extractTodos(text) {
+  const src = String(text || '').trim();
+  if (!src) throw new Error('这段内容没有文字，无法提取待办');
+  const now = new Date();
+  const out = await chat(
+    [
+      { role: 'system', content: TODOS_SYSTEM },
+      { role: 'user', content: `当前时间：${formatTime(now)}（星期${weekdayCn(now)}）\n\n笔记内容：\n${src}` },
+    ],
+    { temperature: 0.1, timeoutMs: 90000 }
+  );
+  const arr = parseTodoArray(out);
+  if (!arr) return [];
+  const res = [];
+  for (const it of arr) {
+    let text = '';
+    let due = '';
+    if (typeof it === 'string') text = it;
+    else if (it && typeof it === 'object') {
+      text = String(it.text || it.todo || it.content || it.title || it.item || '').trim();
+      due = String(it.due || it.time || it.remindAt || '').trim();
+    }
+    if (!text) continue;
+    res.push({ text: text.slice(0, 80), due });
+    if (res.length >= 8) break;
+  }
+  return res;
 }
 
 /**

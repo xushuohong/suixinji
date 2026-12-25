@@ -11,6 +11,7 @@ import {
   unlockAudio,
   systemNotify,
   buildReminderIcs,
+  buildRemindersIcs,
 } from './remind.js';
 
 const { formatTime } = api;
@@ -18,7 +19,7 @@ const { formatTime } = api;
 const $ = (sel, root = document) => root.querySelector(sel);
 
 // 应用版本（与 version.json、sw.js 的 VERSION 对应；发版时一起加 1）
-const APP_VERSION = '8';
+const APP_VERSION = '9';
 
 // ---------------- 常量 ----------------
 const TEXT_PRESETS = [
@@ -602,6 +603,55 @@ async function runMemory(noteId) {
   return ok;
 }
 
+// ---------------- AI 待办提取 ----------------
+/** 候选待办里识别出的时间：无效、已过去或太离谱时返回 null（纯函数） */
+function todoDueDate(c, now = Date.now()) {
+  const s = String((c && c.due) || '').trim();
+  if (!s) return null;
+  const d = new Date(s);
+  if (isNaN(d.getTime())) return null;
+  if (d.getTime() <= now + 60000) return null;
+  return d;
+}
+
+/** 候选待办没识别出时间时的默认提醒时间：1 小时后（整分） */
+function todoFallbackDate(now = Date.now()) {
+  const d = new Date(now + 60 * 60000);
+  d.setSeconds(0, 0);
+  return d;
+}
+
+async function runExtractTodos(noteId) {
+  if (state.busy) {
+    toast('正在处理中，请稍候');
+    return;
+  }
+  const note = store.getNote(noteId);
+  if (!note) return;
+  const src = String(note.aiText || '').trim() || String(note.content || '').trim();
+  if (!src) {
+    state.errors.todos = '这条笔记没有文字内容，无法提取待办';
+    render();
+    return;
+  }
+  delete state.errors.todos;
+  state.busy = 'todos:' + noteId;
+  render();
+  try {
+    const list = await api.extractTodos(src);
+    const fresh = store.getNote(noteId);
+    if (!fresh) throw new Error('笔记已被删除');
+    store.updateNote(noteId, { todoCandidates: list });
+    state.busy = null;
+    render();
+    toast(list.length ? `识别到 ${list.length} 条待办，点「设为提醒」逐条确认` : '这段内容里没有识别到明确的待办', 3200);
+  } catch (e) {
+    state.busy = null;
+    state.errors.todos = e.message || String(e);
+    render();
+  }
+}
+
 // ---------------- 语音转写 ----------------
 async function runTranscribe(noteId, recId) {
   if (state.busy) {
@@ -680,16 +730,17 @@ async function handleAudioUpload(file) {
 
 // ---------------- 笔记列表 ----------------
 function filteredNotes() {
-  const q = state.noteFilter.q.trim().toLowerCase();
+  // 支持空格分隔的多关键词：每个词都要命中（原文 / 润色稿 / 回忆记录 / 录音转写里任一处）
+  const terms = state.noteFilter.q.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const tag = state.noteFilter.tag;
   return sortDesc(store.getNotes())
     .filter((n) => tag === '全部' || n.tag === tag)
     .filter((n) => {
-      if (!q) return true;
+      if (!terms.length) return true;
       const hay = [n.content || '', n.aiText || '', n.memoryText || '', ...(n.recordings || []).map((r) => r.transcript || '')]
         .join('\n')
         .toLowerCase();
-      return hay.includes(q);
+      return terms.every((t) => hay.includes(t));
     });
 }
 
@@ -728,13 +779,44 @@ function notesListHtml() {
     .join('');
 }
 
+// ---------------- 备份到期提醒 ----------------
+const BACKUP_INTERVAL_DAYS = 7;
+
+/** 列表页顶部备份提示文案；不需要提示时返回 ''（纯函数，便于核对） */
+function backupHintText(lastBackupAt, noteCount, now = Date.now()) {
+  if (!noteCount) return '';
+  if (!lastBackupAt) return '还没有导出过备份：清除 Safari 数据或删掉主屏图标会丢失全部笔记';
+  const t = new Date(lastBackupAt).getTime();
+  if (!isFinite(t) || t > now) return '';
+  const days = Math.floor((now - t) / 86400000);
+  if (days < BACKUP_INTERVAL_DAYS) return '';
+  return `距上次备份 ${days} 天：建议现在导出一份 JSON 备份`;
+}
+
+/** 设置页「上次导出备份」说明文字（纯函数） */
+function backupStatusText(lastBackupAt, now = Date.now()) {
+  const t = lastBackupAt ? new Date(lastBackupAt).getTime() : NaN;
+  if (!isFinite(t)) return '上次导出备份：还没有导出过';
+  const days = Math.max(0, Math.floor((now - t) / 86400000));
+  return `上次导出备份：${formatTime(t)}（${days === 0 ? '今天' : days + ' 天前'}）`;
+}
+
+function backupHintHtml() {
+  const hint = backupHintText(store.getBackupMeta().lastBackupAt, store.getNotes().length);
+  if (!hint) return '';
+  return `<div class="backup-hint" id="backup-hint" role="status">
+      <span class="backup-hint-text">${esc(hint)}</span>
+      <button class="btn small" type="button" data-act="export-backup">导出备份</button>
+    </div>`;
+}
+
 function renderNotes() {
   const q = state.noteFilter.q;
   const tag = state.noteFilter.tag;
   const chips = ['全部', ...store.TAGS]
     .map((t) => `<button type="button" class="chip${tag === t ? ' active' : ''}" data-act="filter-tag" data-tag="${t}">${t}</button>`)
     .join('');
-  return `<input id="note-search" type="search" placeholder="搜索笔记内容、转写、AI 稿" value="${escAttr(q)}" autocomplete="off" enterkeyhint="search">
+  return `${backupHintHtml()}<input id="note-search" type="search" placeholder="搜索笔记内容、转写、AI 稿（空格分隔多个词）" value="${escAttr(q)}" autocomplete="off" enterkeyhint="search">
     <div class="chips mt12" role="group" aria-label="按标签筛选">${chips}</div>
     <div id="notes-list" class="mt8">${notesListHtml()}</div>`;
 }
@@ -808,6 +890,40 @@ function renderNoteDetail(id) {
       }
     </div>
     <p class="hint">原文与润色稿同时保存、分开显示；对润色稿不满意可重新生成，原文不会被覆盖。${hasText ? '' : '（原始草稿为空时无法润色）'}</p>
+  </div>`;
+
+  // 2b. 待办提取（从润色稿/原文抽待办，确认后直接设为提醒）
+  const todosBusy = state.busy === 'todos:' + note.id;
+  const terr = state.errors.todos;
+  const todoSrc = String(note.aiText || '').trim() || String(note.content || '').trim();
+  const cands = Array.isArray(note.todoCandidates) ? note.todoCandidates : [];
+  html += `<div class="block" id="todo-block">
+    <div class="block-title"><span>待办提取</span>${cands.length ? `<span class="badge">待确认 ${cands.length}</span>` : ''}</div>`;
+  if (todosBusy) {
+    html += `<div class="block-body"><p class="muted" style="margin:0">AI 正在从内容里找待办…</p></div>`;
+  } else if (cands.length) {
+    html += `<div class="block-body">${cands
+      .map((c, i) => {
+        const d = todoDueDate(c);
+        const when = d ? '建议提醒：' + fmtRemind(d.toISOString()) : '未识别到具体时间（设为 1 小时后）';
+        return `<div class="todo-cand">
+          <div class="todo-cand-text">${esc(c.text || '')}</div>
+          <div class="todo-cand-when">${esc(when)}</div>
+          <div class="row mt8">
+            <button class="btn small primary" type="button" data-act="todo-remind" data-id="${escAttr(note.id)}" data-idx="${i}">设为提醒</button>
+            <button class="btn small" type="button" data-act="todo-dismiss" data-id="${escAttr(note.id)}" data-idx="${i}">忽略</button>
+          </div>
+        </div>`;
+      })
+      .join('')}</div>`;
+  } else {
+    html += `<div class="block-body"><p class="muted" style="margin:0">把内容里「要去做的事」抽出来：识别到明确时间就连时间一起设为提醒，没识别到时间就默认 1 小时后，设好还能改。</p></div>`;
+  }
+  if (terr) html += `<div class="error">${esc(terr)}</div>`;
+  html += `<div class="row mt12">
+      <button class="btn${cands.length ? '' : ' primary'}" type="button" data-act="todos" data-id="${escAttr(note.id)}"${todosBusy || !todoSrc ? ' disabled' : ''}>${todosBusy ? '识别中…' : cands.length ? '重新提取待办' : '从内容中提取待办'}</button>
+    </div>
+    <p class="hint">基于润色稿（还没有润色稿时用原文）抽取，不会改动原文和润色稿。只给模糊时间（如“下周”“尽快”）时不会自动换算；原文没提时间就按 1 小时后提醒。</p>
   </div>`;
 
   // 3. 定时提醒（到点弹窗响铃；也可生成 .ics 交给系统日历，锁屏也能提醒）
@@ -1170,7 +1286,7 @@ function renderAlert() {
   }
 }
 
-function setRemind(noteId, date) {
+function setRemind(noteId, date, opts = {}) {
   if (!date || isNaN(date.getTime())) {
     toast('请先选择提醒时间');
     return;
@@ -1184,7 +1300,7 @@ function setRemind(noteId, date) {
   ensureNotify(false).catch(() => {});
   render();
   toast('已设置提醒：' + formatTime(date), 2600);
-  offerSystemCalendar(noteId);
+  if (opts.offer !== false) offerSystemCalendar(noteId);
 }
 
 /** 设好提醒后，引导把同一时间写进系统日历：iPhone 锁屏/退出后唯一能准时响铃的路径 */
@@ -1248,10 +1364,11 @@ function exportReminderIcs(noteId) {
   }
 }
 
+/** 记录页待提醒区：显示最近 3 条 + 把所有待提醒合并导出成一个 .ics */
 function upcomingRemindersHtml() {
   const list = store
     .getNotes()
-    .filter((n) => n && n.remindAt && !n.remindDone)
+    .filter((n) => n && n.remindAt && !n.remindDone && !isNaN(new Date(n.remindAt).getTime()))
     .sort((a, b) => new Date(a.remindAt) - new Date(b.remindAt));
   if (!list.length) return '';
   const rows = list
@@ -1264,7 +1381,33 @@ function upcomingRemindersHtml() {
       </button>`;
     })
     .join('');
-  return `<div class="remind-strip" aria-label="待提醒">${rows}</div>`;
+  const more = list.length > 3 ? `<div class="remind-row"><span class="what">还有 ${list.length - 3} 条待提醒，见「笔记」列表</span></div>` : '';
+  return `<div class="remind-strip" aria-label="待提醒">${rows}${more}</div>
+    <div class="remind-strip-foot"><button class="btn link" type="button" data-act="remind-ics-all">把这 ${list.length} 条提醒一次导出到系统日历（.ics）</button></div>`;
+}
+
+/** 把当前全部未完成的提醒合并成一个 .ics（导入系统日历一次即可） */
+function exportAllRemindersIcs() {
+  const list = store
+    .getNotes()
+    .filter((n) => n && n.remindAt && !n.remindDone && !isNaN(new Date(n.remindAt).getTime()))
+    .sort((a, b) => new Date(a.remindAt) - new Date(b.remindAt));
+  if (!list.length) {
+    toast('当前没有待提醒的笔记');
+    return;
+  }
+  try {
+    const ics = buildRemindersIcs(list, (n) => remindLabel(n, 60));
+    const ok = downloadText(`随心记-全部提醒-${stamp()}.ics`, ics, 'text/calendar;charset=utf-8');
+    toast(
+      ok
+        ? `已打包 ${list.length} 条提醒：在「文件」里点开这个 .ics 一次导入日历，锁屏也会响`
+        : '生成失败，请重试',
+      4800
+    );
+  } catch (e) {
+    toast('生成日历提醒失败：' + (e.message || e), 3600);
+  }
 }
 
 // ---------------- 会议页 ----------------
@@ -1588,12 +1731,13 @@ function renderSettings() {
     <div class="set-title">数据与备份</div>
     <div class="card" style="margin-top:8px">
       <p class="muted" id="storage-usage" style="margin:0;line-height:1.6">正在统计本机存储占用…</p>
+      <p class="muted" id="backup-status" style="margin:6px 0 0;line-height:1.6">${esc(backupStatusText(store.getBackupMeta().lastBackupAt))}</p>
       <div class="row mt12">
         <button class="btn" type="button" data-act="export-backup">导出备份（JSON）</button>
         <button class="btn" type="button" data-act="import-backup">导入备份</button>
       </div>
       <input type="file" id="backup-file" class="visually-hidden" accept="application/json,.json" tabindex="-1" aria-hidden="true">
-      <p class="hint">备份包含全部笔记、纪要与模型配置（不含 API Key，也不含录音音频文件）。重要纪要请记得手动导出 Markdown 或 JSON 备份。</p>
+      <p class="hint">备份包含全部笔记、纪要与模型配置（不含 API Key，也不含录音音频文件）。导出成功后会记录时间：超过 7 天没备份，「笔记」页顶部会出现一条提醒。重要纪要也请单独导出 Markdown。</p>
       <div class="row mt16">
         <button class="btn danger" type="button" data-act="clear-all">清空全部数据</button>
       </div>
@@ -1683,7 +1827,13 @@ async function handleBackupImport(file) {
 function exportBackup() {
   const data = JSON.stringify(store.buildBackup(), null, 2);
   const ok = downloadText(`随心记-备份-${stamp()}.json`, data, 'application/json;charset=utf-8');
-  toast(ok ? '已导出备份 JSON（不含录音与 API Key）' : '导出失败，请重试', 3200);
+  if (ok) {
+    store.markBackupDone();
+    toast('已导出备份 JSON（不含录音与 API Key）：建议存到「文件」或发到自己的微信收藏', 4200);
+  } else {
+    toast('导出失败，请重试', 3200);
+  }
+  render();
 }
 
 async function clearAll() {
@@ -1878,6 +2028,37 @@ async function handleAction(act, el) {
     case 'memory':
       await runMemory(el.dataset.id);
       return;
+    case 'todos':
+      await runExtractTodos(el.dataset.id);
+      return;
+    case 'todo-remind': {
+      const id = el.dataset.id;
+      const idx = Number(el.dataset.idx);
+      const n = store.getNote(id);
+      const cands = n && Array.isArray(n.todoCandidates) ? n.todoCandidates.slice() : [];
+      const c = cands[idx];
+      if (!c) return;
+      const due = todoDueDate(c);
+      const when = due || todoFallbackDate();
+      cands.splice(idx, 1);
+      store.updateNote(id, { todoCandidates: cands });
+      setRemind(id, when, { offer: false });
+      toast(due ? '已设为提醒：' + formatTime(when) : '未识别到具体时间：已设为 1 小时后，可在「定时提醒」里修改', 3600);
+      return;
+    }
+    case 'todo-dismiss': {
+      const id = el.dataset.id;
+      const idx = Number(el.dataset.idx);
+      const n = store.getNote(id);
+      if (!n) return;
+      const cands = Array.isArray(n.todoCandidates) ? n.todoCandidates.slice() : [];
+      if (!cands[idx]) return;
+      cands.splice(idx, 1);
+      store.updateNote(id, { todoCandidates: cands });
+      render();
+      toast('已忽略这条待办');
+      return;
+    }
     case 'asr':
       await runTranscribe(el.dataset.note, el.dataset.rec);
       return;
@@ -1943,6 +2124,9 @@ async function handleAction(act, el) {
       return;
     case 'remind-ics':
       exportReminderIcs(el.dataset.id);
+      return;
+    case 'remind-ics-all':
+      exportAllRemindersIcs();
       return;
     case 'note-export': {
       const n = store.getNote(el.dataset.id);

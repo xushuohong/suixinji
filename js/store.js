@@ -3,6 +3,7 @@ const LS_NOTES = 'sxj_notes_v1';
 const LS_MINUTES = 'sxj_minutes_v1';
 const LS_SETTINGS = 'sxj_settings_v1';
 const LS_DRAFT = 'sxj_draft_v1';
+const LS_BACKUP_META = 'sxj_backup_meta_v1';
 const DB_NAME = 'sxj_audio_v1';
 const DB_STORE = 'audio';
 
@@ -159,6 +160,22 @@ export function saveDraft(draft) {
   write(LS_DRAFT, { content: draft.content || '', tag: draft.tag || '随手记' });
 }
 
+// ---------- 备份记录 ----------
+/** 上次导出备份的时间（ISO 字符串）；从未导出过返回 '' */
+export function getBackupMeta() {
+  const m = read(LS_BACKUP_META, {});
+  return {
+    lastBackupAt: m && typeof m.lastBackupAt === 'string' ? m.lastBackupAt : '',
+  };
+}
+
+/** 记录一次成功的备份导出 */
+export function markBackupDone(at = new Date()) {
+  const d = at instanceof Date ? at : new Date(at);
+  if (isNaN(d.getTime())) return;
+  write(LS_BACKUP_META, { lastBackupAt: d.toISOString() });
+}
+
 // ---------- 备份 ----------
 /** 生成全部文本数据的备份对象（不含音频文件与 API Key） */
 export function buildBackup() {
@@ -198,6 +215,7 @@ export async function clearAllData() {
   localStorage.removeItem(LS_NOTES);
   localStorage.removeItem(LS_MINUTES);
   localStorage.removeItem(LS_DRAFT);
+  localStorage.removeItem(LS_BACKUP_META);
   await clearAudio().catch(() => {});
 }
 

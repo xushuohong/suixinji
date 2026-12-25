@@ -230,12 +230,8 @@ function foldIcsLine(line) {
   return out + cur;
 }
 
-/**
- * 生成一条带闹钟的系统日历事件（.ics）
- * @param {{id:string, remindAt:string, content?:string, aiText?:string}} note
- * @param {string} title 提醒标题（一般用润色稿或原文首行）
- */
-export function buildReminderIcs(note, title) {
+/** 生成单个 VEVENT 的行（合并导出多条提醒时复用） */
+function eventLines(note, title) {
   const start = new Date(note && note.remindAt);
   if (isNaN(start.getTime())) throw new Error('没有有效的提醒时间');
   const end = new Date(start.getTime() + 15 * 60000);
@@ -243,12 +239,7 @@ export function buildReminderIcs(note, title) {
   const desc = [String((note.aiText || '')).trim(), String((note.content || '')).trim()]
     .filter(Boolean)
     .join('\n\n') || title || '';
-  const lines = [
-    'BEGIN:VCALENDAR',
-    'VERSION:2.0',
-    'PRODID:-//SuiXinJi//Reminder//CN',
-    'CALSCALE:GREGORIAN',
-    'METHOD:PUBLISH',
+  return [
     'BEGIN:VEVENT',
     'UID:' + (note.id || 'note') + '-remind@suixinji',
     'DTSTAMP:' + icsDate(new Date()),
@@ -262,7 +253,40 @@ export function buildReminderIcs(note, title) {
     'DESCRIPTION:' + icsEscape(summary),
     'END:VALARM',
     'END:VEVENT',
+  ];
+}
+
+function calendarText(eventLineGroups) {
+  const lines = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//SuiXinJi//Reminder//CN',
+    'CALSCALE:GREGORIAN',
+    'METHOD:PUBLISH',
+    ...eventLineGroups.flat(),
     'END:VCALENDAR',
   ];
   return lines.map(foldIcsLine).join('\r\n') + '\r\n';
+}
+
+/**
+ * 生成一条带闹钟的系统日历事件（.ics）
+ * @param {{id:string, remindAt:string, content?:string, aiText?:string}} note
+ * @param {string} title 提醒标题（一般用润色稿或原文首行）
+ */
+export function buildReminderIcs(note, title) {
+  return calendarText([eventLines(note, title)]);
+}
+
+/**
+ * 把多条提醒合并进一个 .ics：iPhone 上一次导入即可全部写进系统日历
+ * @param {Array} notes 待提醒的笔记（需有有效的 remindAt）
+ * @param {(note:any)=>string} titleOf 每条提醒的标题
+ */
+export function buildRemindersIcs(notes, titleOf) {
+  const list = (Array.isArray(notes) ? notes : []).filter(
+    (n) => n && n.remindAt && !isNaN(new Date(n.remindAt).getTime())
+  );
+  if (!list.length) throw new Error('没有可导出的提醒');
+  return calendarText(list.map((n) => eventLines(n, titleOf ? titleOf(n) : '')));
 }
