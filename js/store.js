@@ -93,9 +93,36 @@ export function deleteNote(id) {
   const target = notes.find((n) => n.id === id);
   if (!target) return;
   saveNotes(notes.filter((n) => n.id !== id));
-  const recs = Array.isArray(target.recordings) ? target.recordings : [];
+  purgeNoteAudio(target);
+}
+
+/** 只把笔记从列表移除、先不删录音（删除后可撤销用）；返回 { note, index } */
+export function removeNote(id) {
+  const notes = getNotes();
+  const index = notes.findIndex((n) => n.id === id);
+  if (index === -1) return null;
+  const note = notes[index];
+  saveNotes(notes.filter((n) => n.id !== id));
+  return { note, index };
+}
+
+/** 把笔记按原来的位置放回列表（撤销删除） */
+export function restoreNote(note, index = 0) {
+  if (!note || !note.id) return false;
+  const notes = getNotes();
+  if (notes.some((n) => n.id === note.id)) return true;
+  const at = Math.max(0, Math.min(Number(index) || 0, notes.length));
+  notes.splice(at, 0, note);
+  saveNotes(notes);
+  return true;
+}
+
+/** 删除一条笔记名下的录音音频文件（撤销窗口结束后再调用） */
+export function purgeNoteAudio(note) {
+  if (!note) return;
+  const recs = Array.isArray(note.recordings) ? note.recordings : [];
   recs.forEach((r) => {
-    deleteAudio(r.id).catch(() => {});
+    if (r && r.id) deleteAudio(r.id).catch(() => {});
   });
 }
 
@@ -132,6 +159,27 @@ export function updateMinute(id, patch) {
 
 export function deleteMinute(id) {
   saveMinutes(getMinutes().filter((m) => m.id !== id));
+}
+
+/** 把纪要移除（可撤销用）；返回 { minute, index } */
+export function removeMinute(id) {
+  const list = getMinutes();
+  const index = list.findIndex((m) => m.id === id);
+  if (index === -1) return null;
+  const minute = list[index];
+  saveMinutes(list.filter((m) => m.id !== id));
+  return { minute, index };
+}
+
+/** 把纪要按原来的位置放回列表（撤销删除） */
+export function restoreMinute(minute, index = 0) {
+  if (!minute || !minute.id) return false;
+  const list = getMinutes();
+  if (list.some((m) => m.id === minute.id)) return true;
+  const at = Math.max(0, Math.min(Number(index) || 0, list.length));
+  list.splice(at, 0, minute);
+  saveMinutes(list);
+  return true;
 }
 
 // ---------- 设置 ----------

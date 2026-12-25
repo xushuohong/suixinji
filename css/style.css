@@ -1001,3 +1001,48 @@ select:focus {
   font-size: 12px;
   line-height: 1.5;
 }
+
+/* ---------- v10：删除撤销条 / 含录音备份说明 ---------- */
+.undo-bar {
+  position: fixed;
+  left: 50%;
+  bottom: calc(78px + env(safe-area-inset-bottom));
+  z-index: 130;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: 86vw;
+  padding: 9px 10px 9px 14px;
+  border-radius: 9px;
+  background: #111111;
+  color: #ffffff;
+  font-size: 14px;
+  line-height: 1.5;
+  transform: translateX(-50%);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
+}
+
+.undo-text {
+  min-width: 0;
+  word-break: break-word;
+}
+
+.undo-btn {
+  flex: 0 0 auto;
+  padding: 4px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.65);
+  border-radius: 7px;
+  background: transparent;
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.backup-explain {
+  margin: 8px 0 0;
+  color: #666666;
+  font-size: 12px;
+  line-height: 1.55;
+}

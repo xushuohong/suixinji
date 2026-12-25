@@ -2,6 +2,7 @@
 import * as store from './store.js';
 import * as api from './api.js';
 import { Recorder, extForMime } from './recorder.js';
+import { makeZip, readZip } from './zip.js';
 import {
   Reminders,
   fmtRemind,
@@ -19,7 +20,7 @@ const { formatTime } = api;
 const $ = (sel, root = document) => root.querySelector(sel);
 
 // 应用版本（与 version.json、sw.js 的 VERSION 对应；发版时一起加 1）
-const APP_VERSION = '9';
+const APP_VERSION = '10';
 
 // ---------------- 常量 ----------------
 const TEXT_PRESETS = [
@@ -184,6 +185,68 @@ function toast(msg, ms = 2600) {
   toastTimer = setTimeout(() => el.classList.add('hidden'), ms);
 }
 
+// ---------------- 可撤销删除（底部条：删除后 8 秒内可点「撤销」） ----------------
+let undoEntry = null; // { timer, onUndo, onCommit }
+
+/** 收起撤销条；commit=true 时执行删除收尾（如清理录音文件） */
+function hideUndoBar(commit) {
+  const bar = $('#undo-bar');
+  if (bar) {
+    bar.classList.add('hidden');
+    bar.innerHTML = '';
+  }
+  const cur = undoEntry;
+  undoEntry = null;
+  if (cur) {
+    clearTimeout(cur.timer);
+    if (commit && cur.onCommit) {
+      try {
+        cur.onCommit();
+      } catch (e) {
+        /* 忽略：清理失败不影响主流程 */
+      }
+    }
+  }
+}
+
+/**
+ * 显示一条带「撤销」按钮的底部提示条
+ * @param {string} text 提示文案
+ * @param {Function} onUndo 点「撤销」时执行
+ * @param {Function} [onCommit] 撤销窗口结束后执行（用于真正删除录音等）
+ * @param {number} [ms] 撤销窗口，默认 8 秒
+ */
+function showUndoBar(text, onUndo, onCommit, ms = 8000) {
+  const bar = $('#undo-bar');
+  if (!bar) return;
+  if (undoEntry) hideUndoBar(true); // 上一条的撤销窗口立即结束
+  const t = $('#toast');
+  if (t) t.classList.add('hidden');
+  bar.innerHTML = `<span class="undo-text">${esc(text)}</span><button class="undo-btn" type="button">撤销</button>`;
+  bar.classList.remove('hidden');
+  const cur = { onUndo, onCommit: onCommit || null, timer: null };
+  cur.timer = setTimeout(() => {
+    if (undoEntry === cur) hideUndoBar(true);
+  }, ms);
+  undoEntry = cur;
+  const btn = bar.querySelector('.undo-btn');
+  if (btn) {
+    btn.addEventListener(
+      'click',
+      () => {
+        if (undoEntry !== cur) return;
+        hideUndoBar(false);
+        try {
+          cur.onUndo();
+        } catch (e) {
+          toast('撤销失败：' + (e.message || e), 3600);
+        }
+      },
+      { once: true }
+    );
+  }
+}
+
 function confirmDialog(message, okText = '确定') {
   return new Promise((resolve) => {
     const mask = $('#modal');
@@ -237,9 +300,8 @@ async function copyText(text) {
   }
 }
 
-function downloadText(filename, text, mime = 'text/markdown;charset=utf-8') {
+function downloadBlob(filename, blob) {
   try {
-    const blob = new Blob([text], { type: mime });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -251,6 +313,14 @@ function downloadText(filename, text, mime = 'text/markdown;charset=utf-8') {
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 10000);
     return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+function downloadText(filename, text, mime = 'text/markdown;charset=utf-8') {
+  try {
+    return downloadBlob(filename, new Blob([text], { type: mime }));
   } catch (e) {
     return false;
   }
@@ -1734,10 +1804,11 @@ function renderSettings() {
       <p class="muted" id="backup-status" style="margin:6px 0 0;line-height:1.6">${esc(backupStatusText(store.getBackupMeta().lastBackupAt))}</p>
       <div class="row mt12">
         <button class="btn" type="button" data-act="export-backup">导出备份（JSON）</button>
+        <button class="btn" type="button" data-act="export-backup-zip">导出备份（含录音）</button>
         <button class="btn" type="button" data-act="import-backup">导入备份</button>
       </div>
-      <input type="file" id="backup-file" class="visually-hidden" accept="application/json,.json" tabindex="-1" aria-hidden="true">
-      <p class="hint">备份包含全部笔记、纪要与模型配置（不含 API Key，也不含录音音频文件）。导出成功后会记录时间：超过 7 天没备份，「笔记」页顶部会出现一条提醒。重要纪要也请单独导出 Markdown。</p>
+      <input type="file" id="backup-file" class="visually-hidden" accept="application/json,.json,application/zip,.zip" tabindex="-1" aria-hidden="true">
+      <p class="hint">备份包含全部笔记、纪要与模型配置（不含 API Key）。<b>JSON</b> 只有文字，体积小；<b>含录音</b> 会把文字和录音音频打成一个 <code>.zip</code>，体积较大。导入两种都可以：选 <code>.zip</code> 时会把备份里的录音写回本机，原有录音不受影响。导出成功后会更新上方的「上次导出备份」时间：超过 7 天没备份，「笔记」页顶部会出现一条提醒。重要纪要也请单独导出 Markdown。</p>
       <div class="row mt16">
         <button class="btn danger" type="button" data-act="clear-all">清空全部数据</button>
       </div>
@@ -1799,26 +1870,100 @@ function applyPreset(presetId) {
   render();
 }
 
+/** 音频文件名后缀 → mime（导入 zip 时录音元信息里没带 mime 的情况用） */
+function mimeFromExt(name) {
+  const ext = String(name || '').split('.').pop().toLowerCase();
+  const map = {
+    m4a: 'audio/mp4',
+    mp4: 'audio/mp4',
+    webm: 'audio/webm',
+    ogg: 'audio/ogg',
+    mp3: 'audio/mpeg',
+    wav: 'audio/wav',
+    aac: 'audio/aac',
+  };
+  return map[ext] || 'application/octet-stream';
+}
+
 async function handleBackupImport(file) {
   try {
-    const text = await file.text();
+    const buf = new Uint8Array(await file.arrayBuffer());
+    // 按文件头判断是 zip 还是纯 JSON，不依赖扩展名
+    const isZip = buf.length > 4 && buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05);
     let obj;
-    try {
-      obj = JSON.parse(text);
-    } catch (e) {
-      throw new Error('不是有效的 JSON 文件');
+    let audioEntries = [];
+    if (isZip) {
+      const entries = await readZip(buf);
+      const jsonEntry = entries.find((e) => e.name === 'backup.json') || entries.find((e) => /\.json$/i.test(e.name));
+      if (!jsonEntry) throw new Error('zip 里没有 backup.json，不是本应用导出的备份');
+      if (jsonEntry.method !== 0) throw new Error('暂不支持压缩过的备份 zip，请用本应用「导出备份（含录音）」生成的包');
+      try {
+        obj = JSON.parse(new TextDecoder().decode(jsonEntry.data));
+      } catch (e) {
+        throw new Error('备份清单不是有效的 JSON');
+      }
+      audioEntries = entries.filter((e) => e.name.indexOf('audio/') === 0 && e.data.length > 0);
+    } else {
+      try {
+        obj = JSON.parse(new TextDecoder().decode(buf));
+      } catch (e) {
+        throw new Error('不是有效的 JSON 或 zip 备份文件');
+      }
     }
     const cnt = Array.isArray(obj.notes) ? obj.notes.length : 0;
     const mcnt = Array.isArray(obj.minutes) ? obj.minutes.length : 0;
+    const audioTip = audioEntries.length
+      ? `并把备份里的 ${audioEntries.length} 段录音写回本机（备份里没有的录音不受影响）`
+      : '（不含录音文件）';
     const ok = await confirmDialog(
-      `导入备份将覆盖当前全部笔记与纪要（音频文件不导入也不删除）。\n\n备份内容：笔记 ${cnt} 条、纪要 ${mcnt} 条。\n确定导入吗？`,
+      `导入备份将覆盖当前全部笔记与纪要，${audioTip}。\n\n备份内容：笔记 ${cnt} 条、纪要 ${mcnt} 条。\n确定导入吗？`,
       '导入'
     );
     if (!ok) return;
     store.importBackup(obj);
+    // 录音元信息（mime、名称、时长、创建时间）来自笔记里的 recordings 列表，音频内容来自 zip
+    let restored = 0;
+    let skipped = 0;
+    if (audioEntries.length) {
+      const metaById = {};
+      obj.notes.forEach((n) => {
+        (Array.isArray(n.recordings) ? n.recordings : []).forEach((r) => {
+          if (r && r.id) metaById[r.id] = r;
+        });
+      });
+      for (const e of audioEntries) {
+        const id = e.name.slice('audio/'.length).replace(/\.[^./]+$/, '');
+        const meta = metaById[id];
+        if (!meta) {
+          skipped++;
+          continue;
+        }
+        if (e.method !== 0) {
+          skipped++;
+          continue;
+        }
+        try {
+          const mime = meta.mime || mimeFromExt(e.name) || 'application/octet-stream';
+          const blob = new Blob([e.data], { type: mime });
+          await store.putAudio({
+            id,
+            blob,
+            mime,
+            name: meta.name || id,
+            duration: meta.duration || 0,
+            size: blob.size,
+            createdAt: meta.createdAt || new Date().toISOString(),
+          });
+          restored++;
+        } catch (err) {
+          skipped++;
+        }
+      }
+    }
     state.noteFilter = { q: '', tag: '全部' };
     render();
-    toast(`已导入：笔记 ${cnt} 条、纪要 ${mcnt} 条`, 3200);
+    const audioMsg = audioEntries.length ? `、录音 ${restored} 段` + (skipped ? `（${skipped} 段未恢复）` : '') : '';
+    toast(`已导入：笔记 ${cnt} 条、纪要 ${mcnt} 条${audioMsg}`, 3600);
   } catch (e) {
     toast('导入失败：' + (e.message || e), 4200);
   }
@@ -1836,9 +1981,65 @@ function exportBackup() {
   render();
 }
 
+let zipExportBusy = false;
+
+/** 导出「文字 + 录音」的 zip 备份：backup.json + audio/<录音id>.<后缀> */
+async function exportBackupZip() {
+  if (zipExportBusy) {
+    toast('正在打包备份，请稍候…', 2200);
+    return;
+  }
+  zipExportBusy = true;
+  try {
+    toast('正在打包备份（含录音），录音多时请稍等…', 6000);
+    const backup = store.buildBackup();
+    const files = [
+      {
+        name: 'backup.json',
+        blob: new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json;charset=utf-8' }),
+      },
+    ];
+    let audioCount = 0;
+    let missing = 0;
+    for (const n of backup.notes) {
+      for (const r of Array.isArray(n.recordings) ? n.recordings : []) {
+        if (!r || !r.id) continue;
+        let rec = null;
+        try {
+          rec = await store.getAudio(r.id);
+        } catch (e) {
+          rec = null;
+        }
+        if (!rec || !rec.blob) {
+          missing++;
+          continue;
+        }
+        const mime = r.mime || rec.mime || '';
+        files.push({ name: `audio/${r.id}.${extForMime(mime)}`, blob: rec.blob });
+        audioCount++;
+      }
+    }
+    const zip = await makeZip(files);
+    const ok = downloadBlob(`随心记-备份含录音-${stamp()}.zip`, zip);
+    if (ok) {
+      store.markBackupDone();
+      const missTip = missing ? `；另有 ${missing} 段录音音频在本机已找不到，未包含` : '';
+      toast(`已导出备份：文字 + ${audioCount} 段录音，共 ${fmtSize(zip.size)}${missTip}`, 4600);
+    } else {
+      toast('导出失败，请重试', 3200);
+    }
+    render();
+  } catch (e) {
+    toast('打包备份失败：' + (e.message || e), 4200);
+  } finally {
+    zipExportBusy = false;
+  }
+}
+
 async function clearAll() {
   const ok = await confirmDialog('确定清空全部数据吗？\n将删除所有笔记、纪要、录音和草稿，不可恢复。\n（设置与 API Key 会保留）', '清空');
   if (!ok) return;
+  hideUndoBar(false); // 丢弃尚未结束的撤销窗口，避免清空后又被恢复
   try {
     await store.clearAllData();
     state.pending = null;
@@ -2143,19 +2344,31 @@ async function handleAction(act, el) {
       return;
     }
     case 'note-delete': {
-      const ok = await confirmDialog('确定删除这条笔记吗？\n笔记下的录音也会一并删除，不可恢复。', '删除');
-      if (!ok) return;
-      store.deleteNote(el.dataset.id);
+      const id = el.dataset.id;
+      const removed = store.removeNote(id);
+      if (!removed) return;
       state.sub = null;
       state.editingNote = false;
       state.editDraft = null;
+      state.alerts = state.alerts.filter((x) => x !== id);
+      renderAlert();
       try {
         history.back();
       } catch (e) {
         /* 忽略 */
       }
       render();
-      toast('笔记已删除');
+      showUndoBar(
+        '笔记已删除',
+        () => {
+          store.restoreNote(removed.note, removed.index);
+          render();
+          toast('已恢复这条笔记', 2400);
+        },
+        () => {
+          store.purgeNoteAudio(removed.note);
+        }
+      );
       return;
     }
 
@@ -2216,9 +2429,8 @@ async function handleAction(act, el) {
       return;
     }
     case 'minute-delete': {
-      const ok = await confirmDialog('确定删除这条纪要吗？不可恢复。\n（生成它的源笔记不受影响）', '删除');
-      if (!ok) return;
-      store.deleteMinute(el.dataset.id);
+      const removed = store.removeMinute(el.dataset.id);
+      if (!removed) return;
       state.sub = null;
       state.editingMinute = false;
       state.minuteEdit = null;
@@ -2228,7 +2440,11 @@ async function handleAction(act, el) {
         /* 忽略 */
       }
       render();
-      toast('纪要已删除');
+      showUndoBar('纪要已删除', () => {
+        store.restoreMinute(removed.minute, removed.index);
+        render();
+        toast('已恢复这条纪要', 2400);
+      });
       return;
     }
 
@@ -2249,6 +2465,9 @@ async function handleAction(act, el) {
     }
     case 'export-backup':
       exportBackup();
+      return;
+    case 'export-backup-zip':
+      await exportBackupZip();
       return;
     case 'import-backup': {
       const input = document.getElementById('backup-file');
