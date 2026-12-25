@@ -21,7 +21,7 @@ const { formatTime } = api;
 const $ = (sel, root = document) => root.querySelector(sel);
 
 // 应用版本（与 version.json、sw.js 的 VERSION 对应；发版时一起加 1）
-const APP_VERSION = '14';
+const APP_VERSION = '15';
 
 // 所有录音入口统一的 iOS 限制提示（长录音建议用系统语音备忘录）
 const REC_IOS_TIP =
@@ -2661,8 +2661,19 @@ async function pasteFromClipboard() {
   }
 }
 
+const SHARE_CODE = 'LZQQ7EJ7DJ';
+
+/** 分享链接必须带 sharecode，否则平台会返回「链接不完整」 */
+function shareLink() {
+  let search = location.search || '';
+  if (!/[?&]sharecode=/.test(search)) {
+    search = (search ? search + '&' : '?') + 'sharecode=' + SHARE_CODE;
+  }
+  return location.origin + location.pathname + search;
+}
+
 function shareFriendText() {
-  const url = location.origin + location.pathname + (location.search || '');
+  const url = shareLink();
   return (
     '推荐一个本地优先的 AI 备忘录「随心记」：打开就写、一键润色、原文不覆盖，数据只存在自己手机里，不用注册、没有广告。\n' +
     '用手机浏览器打开链接，添加到主屏幕即可像 App 一样用（AI 功能需填写自己的 API Key）：\n' +
@@ -3475,7 +3486,7 @@ async function handleAction(act, el) {
     }
     case 'copy-share-text': {
       const ok = await copyText(shareFriendText());
-      toast(ok ? '推荐文案已复制，可直接发给朋友' : '复制失败，请手动复制链接', 3000);
+      toast(ok ? '推荐文案已复制（链接含 sharecode），可直接发给朋友' : '复制失败，请手动复制链接', 3000);
       return;
     }
     case 'test-alarm': {
