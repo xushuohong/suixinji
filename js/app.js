@@ -6,7 +6,8 @@ import {
   Reminders,
   fmtRemind,
   parseLocalDatetime,
-  playAlarm,
+  startAlarmLoop,
+  stopAlarmLoop,
   unlockAudio,
   systemNotify,
   buildReminderIcs,
@@ -17,7 +18,7 @@ const { formatTime } = api;
 const $ = (sel, root = document) => root.querySelector(sel);
 
 // 应用版本（与 version.json、sw.js 的 VERSION 对应；发版时一起加 1）
-const APP_VERSION = '7';
+const APP_VERSION = '8';
 
 // ---------------- 常量 ----------------
 const TEXT_PRESETS = [
@@ -818,7 +819,7 @@ function renderNoteDetail(id) {
   html += `<div class="block" id="remind-block">
     <div class="block-title"><span>定时提醒</span>${remindSet ? `<span class="badge remind${remindDue ? ' due' : ''}">${esc(fmtRemind(note.remindAt))}</span>` : ''}</div>`;
   if (remindSet) {
-    html += `<p class="muted" style="margin:0 0 8px">已设定：${esc(formatTime(note.remindAt))}。到点会弹提醒并响铃（页面开着才有效）；要锁屏也提醒，点「添加到系统日历」。</p>
+    html += `<p class="muted" style="margin:0 0 8px">已设定：${esc(formatTime(note.remindAt))}。到点会弹出全屏闹钟卡片并持续响铃（页面开着才有效）；要锁屏/退出也提醒，点「添加到系统日历」。</p>
       <div class="row">
         <button class="btn small" type="button" data-act="remind-done" data-id="${escAttr(note.id)}">完成</button>
         <button class="btn small" type="button" data-act="remind-ics" data-id="${escAttr(note.id)}">添加到系统日历</button>
@@ -835,7 +836,7 @@ function renderNoteDetail(id) {
       <button class="chip" type="button" data-act="remind-quick" data-id="${escAttr(note.id)}" data-tod="20:00"${tonightDay}>${tonightLabel}</button>
       <button class="chip" type="button" data-act="remind-quick" data-id="${escAttr(note.id)}" data-tod="09:00" data-day="1">明早 9:00</button>
     </div>
-    <p class="hint">到点会在这台手机上弹窗、响铃并发系统通知（只在本页打开时有效）。要锁屏也能叫醒你：点「添加到系统日历」，打开下载的 .ics 加入 iPhone 日历，用系统闹钟提醒。</p>
+    <p class="hint">到点后（页面开着时）会弹出全屏提醒卡片，循环响铃直到你点「完成」或「稍后」。iPhone 锁屏或退出后网页无法自己响铃：点「添加到系统日历」，打开下载的 .ics 点「添加」，由系统日历准时提醒（最可靠）。</p>
   </div>`;
 
   // 4. 录音与转写（可选，放在文字之后；没有录音时收起，保持备忘录的简洁）
@@ -1090,12 +1091,12 @@ function notifyStatusText() {
 }
 
 function onReminderDue(note) {
-  store.updateNote(note.id, { remindFired: true, remindFiredAt: new Date().toISOString() });
+  store.updateNote(note.id, { remindFired: true, remindFiredAt: new Date().toISOString(), remindAck: false });
   if (!state.alerts.includes(note.id)) state.alerts.push(note.id);
   try {
-    playAlarm();
+    startAlarmLoop();
   } catch (e) {
-    /* 忽略：没有声音也还有弹条 */
+    /* 忽略：没有声音也还有全屏提醒卡片 */
   }
   try {
     systemNotify('随心记提醒 · ' + fmtRemind(note.remindAt), remindLabel(note, 60), 'sxj-' + note.id);
@@ -1103,6 +1104,35 @@ function onReminderDue(note) {
     /* 忽略 */
   }
   renderAlert();
+}
+
+/** 打开页面时，把「已经到点但还没处理」的提醒重新摆到台面上（关掉 App 期间到点的也补上） */
+function restoreDueAlerts() {
+  const now = Date.now();
+  const due = store
+    .getNotes()
+    .filter((n) => {
+      if (!n || !n.remindAt || n.remindDone || n.remindAck) return false;
+      const t = new Date(n.remindAt).getTime();
+      return !isNaN(t) && t <= now;
+    })
+    .sort((a, b) => new Date(a.remindAt) - new Date(b.remindAt));
+  let added = false;
+  for (const n of due) {
+    if (!n.remindFired) {
+      onReminderDue(n); // 内含 renderAlert 与响铃
+    } else if (!state.alerts.includes(n.id)) {
+      state.alerts.push(n.id);
+      added = true;
+    }
+  }
+  if (added) renderAlert();
+}
+
+function alertClock(iso) {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  return pad2(d.getHours()) + ':' + pad2(d.getMinutes());
 }
 
 function renderAlert() {
@@ -1114,22 +1144,30 @@ function renderAlert() {
   });
   const id = state.alerts[0];
   if (!id) {
+    stopAlarmLoop();
     bar.classList.add('hidden');
     bar.innerHTML = '';
     return;
   }
   const n = store.getNote(id);
-  const more = state.alerts.length > 1 ? `<span class="muted">还有 ${state.alerts.length - 1} 条</span>` : '';
-  bar.innerHTML = `<div class="alert-card" role="alert">
-      <div class="row between"><span class="alert-title">提醒 · ${esc(fmtRemind(n.remindAt))}</span>${more}</div>
-      <div class="alert-body">${esc(remindLabel(n, 120))}</div>
-      <div class="row mt12">
-        <button class="btn small primary" type="button" data-alert="open" data-id="${escAttr(id)}">查看笔记</button>
-        <button class="btn small" type="button" data-alert="snooze" data-id="${escAttr(id)}">10 分钟后再提醒</button>
-        <button class="btn small" type="button" data-alert="done" data-id="${escAttr(id)}">完成</button>
+  const more = state.alerts.length > 1 ? `还有 ${state.alerts.length - 1} 条到点提醒` : '响铃中，处理后自动停止';
+  bar.innerHTML = `<div class="alert-card" role="alertdialog" aria-modal="true" aria-label="到点提醒">
+      <div class="alert-kicker">随心记 · 到点提醒</div>
+      <div class="alert-clock">${esc(alertClock(n.remindAt))}</div>
+      <div class="alert-title">${esc(fmtRemind(n.remindAt))} · ${esc(more)}</div>
+      <div class="alert-body">${esc(remindLabel(n, 160))}</div>
+      <div class="alert-actions">
+        <button class="btn primary" type="button" data-alert="open" data-id="${escAttr(id)}">查看笔记</button>
+        <button class="btn" type="button" data-alert="snooze" data-id="${escAttr(id)}">10 分钟后再提醒</button>
+        <button class="btn" type="button" data-alert="done" data-id="${escAttr(id)}">完成</button>
       </div>
     </div>`;
   bar.classList.remove('hidden');
+  try {
+    startAlarmLoop();
+  } catch (e) {
+    /* 忽略 */
+  }
 }
 
 function setRemind(noteId, date) {
@@ -1142,14 +1180,30 @@ function setRemind(noteId, date) {
     return;
   }
   if (!store.getNote(noteId)) return;
-  store.updateNote(noteId, { remindAt: date.toISOString(), remindDone: false, remindFired: false });
+  store.updateNote(noteId, { remindAt: date.toISOString(), remindDone: false, remindFired: false, remindAck: false });
   ensureNotify(false).catch(() => {});
   render();
-  toast('已设置提醒：' + formatTime(date) + '（页面开着才会响）', 3200);
+  toast('已设置提醒：' + formatTime(date), 2600);
+  offerSystemCalendar(noteId);
+}
+
+/** 设好提醒后，引导把同一时间写进系统日历：iPhone 锁屏/退出后唯一能准时响铃的路径 */
+async function offerSystemCalendar(noteId) {
+  const n = store.getNote(noteId);
+  if (!n || !n.remindAt) return;
+  try {
+    const ok = await confirmDialog(
+      '已设好提醒。\n\n要同时在手机系统日历里加一个闹钟吗？\n锁屏或退出随心记后，只有系统日历能在到点时叫醒你（iPhone 上网页无法后台响铃）。\n\n点「加入系统日历」会下载一个 .ics 文件，打开后点「添加」即可。',
+      '加入系统日历'
+    );
+    if (ok) exportReminderIcs(noteId);
+  } catch (e) {
+    /* 忽略 */
+  }
 }
 
 function clearRemind(noteId) {
-  store.updateNote(noteId, { remindAt: null, remindDone: false, remindFired: false });
+  store.updateNote(noteId, { remindAt: null, remindDone: false, remindFired: false, remindAck: false });
   state.alerts = state.alerts.filter((x) => x !== noteId);
   renderAlert();
   render();
@@ -1157,7 +1211,7 @@ function clearRemind(noteId) {
 }
 
 function finishRemind(noteId) {
-  store.updateNote(noteId, { remindAt: null, remindDone: true, remindFired: false });
+  store.updateNote(noteId, { remindAt: null, remindDone: true, remindFired: false, remindAck: false });
   state.alerts = state.alerts.filter((x) => x !== noteId);
   renderAlert();
   render();
@@ -1170,6 +1224,7 @@ function snoozeRemind(noteId, minutes = 10) {
     remindAt: new Date(Date.now() + minutes * 60000).toISOString(),
     remindDone: false,
     remindFired: false,
+    remindAck: false,
   });
   state.alerts = state.alerts.filter((x) => x !== noteId);
   renderAlert();
@@ -1187,7 +1242,7 @@ function exportReminderIcs(noteId) {
     const ics = buildReminderIcs(n, remindLabel(n, 60));
     const d = new Date(n.remindAt);
     const ok = downloadText(`随心记-提醒-${stamp(d)}.ics`, ics, 'text/calendar;charset=utf-8');
-    toast(ok ? '已生成 .ics：在 iPhone 上打开并「添加到日历」，锁屏也会提醒' : '生成失败，请重试', 4200);
+    toast(ok ? '已下载 .ics：在「文件」里点开它 → 点「添加」加入日历，锁屏也会响' : '生成失败，请重试', 4600);
   } catch (e) {
     toast('生成日历提醒失败：' + (e.message || e), 3600);
   }
@@ -1526,8 +1581,9 @@ function renderSettings() {
       <p class="muted" id="notify-status" style="margin:0;line-height:1.6">${esc(notifyStatusText())}</p>
       <div class="row mt12">
         <button class="btn" type="button" data-act="ask-notify">开启系统通知</button>
+        <button class="btn" type="button" data-act="test-alarm">测试响铃</button>
       </div>
-      <p class="hint">提醒计时只在页面打开时工作（iPhone 锁屏或切后台后会暂停网页）。想要锁屏也能被叫醒：在笔记里点「添加到系统日历」，把生成的 .ics 加入系统日历，由系统闹钟提醒，最可靠。</p>
+      <p class="hint">到点后若本页开着：弹出全屏闹钟卡片、循环响铃并尽量震动，发系统通知，直到你点「完成」或「稍后」。iPhone 锁屏或退出后网页无法自己响铃（系统限制，开任何权限都不行）：设置提醒后选「加入系统日历」，在「文件」里点开下载的 .ics 点「添加」，由系统日历准时响铃。</p>
     </div>
     <div class="set-title">数据与备份</div>
     <div class="card" style="margin-top:8px">
@@ -1993,6 +2049,15 @@ async function handleAction(act, el) {
     }
 
     // 设置页
+    case 'test-alarm': {
+      unlockAudio();
+      startAlarmLoop();
+      toast('正在测试响铃 6 秒：听不到请检查 iPhone 侧边静音键和音量', 4200);
+      setTimeout(() => {
+        if (!state.alerts.length) stopAlarmLoop();
+      }, 6000);
+      return;
+    }
     case 'ask-notify': {
       const perm = await ensureNotify(true);
       if (perm === 'granted') render();
@@ -2176,6 +2241,7 @@ $('#alert-bar').addEventListener('click', (e) => {
   const id = btn.dataset.id;
   const act = btn.dataset.alert;
   if (act === 'open') {
+    store.updateNote(id, { remindAck: true });
     state.alerts = state.alerts.filter((x) => x !== id);
     renderAlert();
     if (isRecBusy()) {
@@ -2272,6 +2338,8 @@ function init() {
   document.addEventListener('pointerdown', () => unlockAudio(), { passive: true });
   // 定时提醒：每 3 秒检查一次，页面切回前台也会立即检查
   reminders.start(() => store.getNotes(), onReminderDue);
+  // 关掉 App 期间到点、还没处理的提醒：重新打开时补上（全屏卡片 + 响铃）
+  restoreDueAlerts();
   renderAlert();
   render();
 }

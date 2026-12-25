@@ -592,39 +592,68 @@ select:focus {
 
 .alert-bar {
   position: fixed;
-  left: 0;
+  top: 0;
   right: 0;
-  bottom: calc(52px + env(safe-area-inset-bottom));
+  bottom: 0;
+  left: 0;
   z-index: 90;
-  padding: 0 12px;
-  pointer-events: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: max(20px, env(safe-area-inset-top)) 20px max(20px, env(safe-area-inset-bottom));
+  background: rgba(17, 17, 17, 0.42);
 }
 
 .alert-card {
-  max-width: 536px;
-  margin: 0 auto;
-  padding: 12px;
+  width: 100%;
+  max-width: 380px;
+  padding: 22px 18px 18px;
   border: 1.5px solid #111111;
-  border-radius: 12px;
+  border-radius: 18px;
   background: #ffffff;
-  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.14);
-  pointer-events: auto;
+  box-shadow: 0 10px 36px rgba(0, 0, 0, 0.28);
+  text-align: center;
 }
 
-.alert-title {
+.alert-kicker {
   color: #666666;
   font-size: 12px;
+  letter-spacing: 0.08em;
   line-height: 1.4;
 }
 
-.alert-body {
-  margin-top: 4px;
+.alert-clock {
+  margin-top: 6px;
   color: #111111;
-  font-size: 16px;
-  font-weight: 600;
+  font-size: 46px;
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: 1px;
+}
+
+.alert-title {
+  margin-top: 6px;
+  color: #666666;
+  font-size: 12px;
   line-height: 1.5;
+}
+
+.alert-body {
+  margin-top: 14px;
+  color: #111111;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.55;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.alert-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 18px;
 }
 
 /* ---------- 笔记详情 ---------- */

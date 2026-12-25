@@ -130,6 +130,40 @@ export function playAlarm(repeats = 3) {
   }
 }
 
+// ---------- 闹钟式持续响铃（循环，直到用户在提醒卡片上处理） ----------
+let alarmTimer = null;
+
+function vibratePattern(pattern) {
+  try {
+    if (navigator.vibrate) navigator.vibrate(pattern);
+  } catch (e) {
+    /* 忽略：iOS Safari 不支持振动 */
+  }
+}
+
+/** 开始循环响铃：反复响铃 + 尽力震动，直到调用 stopAlarmLoop() */
+export function startAlarmLoop() {
+  if (alarmTimer) return;
+  const ring = () => {
+    playAlarm(3);
+    vibratePattern([400, 200, 400, 200, 600]);
+  };
+  ring();
+  alarmTimer = setInterval(ring, 2600);
+}
+
+export function stopAlarmLoop() {
+  if (alarmTimer) {
+    clearInterval(alarmTimer);
+    alarmTimer = null;
+  }
+  try {
+    if (navigator.vibrate) navigator.vibrate(0);
+  } catch (e) {
+    /* 忽略 */
+  }
+}
+
 // ---------- 系统通知（iOS 16.4+ 添加到主屏幕的 PWA 可用；页面在前台或刚切回时触发） ----------
 export function systemNotify(title, body, tag) {
   try {
