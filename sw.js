@@ -1,5 +1,5 @@
 /* 个人随心记 Service Worker：只缓存本站静态资源，支持离线打开页面壳；不拦截 AI 接口等跨域请求 */
-const VERSION = 'v10';
+const VERSION = 'v11';
 const CACHE = 'sxj-' + VERSION;
 // 联网时优先走网络（拿最新文件），超时或断网才回退到本机缓存
 const NET_TIMEOUT = 4000;

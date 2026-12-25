@@ -20,7 +20,7 @@ const { formatTime } = api;
 const $ = (sel, root = document) => root.querySelector(sel);
 
 // 应用版本（与 version.json、sw.js 的 VERSION 对应；发版时一起加 1）
-const APP_VERSION = '10';
+const APP_VERSION = '11';
 
 // ---------------- 常量 ----------------
 const TEXT_PRESETS = [
@@ -63,6 +63,9 @@ const state = {
   // 笔记编辑
   editingNote: false,
   editDraft: null,
+  // AI 润色：当前风格（default/short/formal/oral）与正在手动编辑的润色稿
+  polishStyle: 'default',
+  aiEdit: null, // { noteId, text }
   // 会议
   minuteForm: { time: '', attendees: '' },
   minuteSel: new Set(),
@@ -324,6 +327,58 @@ function downloadText(filename, text, mime = 'text/markdown;charset=utf-8') {
   } catch (e) {
     return false;
   }
+}
+
+/** 是否能用系统分享面板发出这个文件（iPhone 上可直接「存储到文件」/ iCloud / 微信收藏） */
+function canShareFile(file) {
+  try {
+    return (
+      typeof navigator !== 'undefined' &&
+      typeof navigator.share === 'function' &&
+      typeof navigator.canShare === 'function' &&
+      navigator.canShare({ files: [file] })
+    );
+  } catch (e) {
+    return false;
+  }
+}
+
+/**
+ * 导出文件：优先调系统分享面板；不支持、分享失败或用户取消时分别给出明确结果
+ * @returns {Promise<'shared'|'downloaded'|'cancelled'|'failed'>}
+ */
+async function saveFile(filename, blob, title = '') {
+  let file = null;
+  try {
+    file = new File([blob], filename, { type: blob.type || 'application/octet-stream' });
+  } catch (e) {
+    file = null;
+  }
+  if (file && canShareFile(file)) {
+    try {
+      await navigator.share({ files: [file], title });
+      return 'shared';
+    } catch (e) {
+      if (e && e.name === 'AbortError') return 'cancelled';
+      /* 其它错误（不支持、非用户手势等）回退为下载 */
+    }
+  }
+  return downloadBlob(filename, blob) ? 'downloaded' : 'failed';
+}
+
+async function saveTextFile(filename, text, mime = 'text/markdown;charset=utf-8') {
+  try {
+    return await saveFile(filename, new Blob([text], { type: mime }), filename);
+  } catch (e) {
+    return 'failed';
+  }
+}
+
+function saveResultTip(result, what) {
+  if (result === 'shared') return what + ' 已打开分享面板：可存到「文件」、发到微信收藏或 AirDrop';
+  if (result === 'downloaded') return what + ' 已下载；若未自动保存，可到「文件 → 下载」查看';
+  if (result === 'cancelled') return '已取消导出';
+  return '导出失败，请重试';
 }
 
 function noteToMarkdown(note) {
@@ -608,7 +663,7 @@ async function stopRecording(autoResult) {
 }
 
 // ---------------- AI 补齐润色 ----------------
-async function runPolish(noteId) {
+async function runPolish(noteId, opts = {}) {
   if (state.busy) {
     toast('正在处理中，请稍候');
     return;
@@ -620,13 +675,18 @@ async function runPolish(noteId) {
     render();
     return;
   }
+  const style = opts.style || state.polishStyle || 'default';
   delete state.errors.polish;
   state.busy = 'polish:' + noteId;
   render();
   let ok = false;
   try {
-    const out = await api.polishDraft(note.content);
-    store.updateNote(noteId, { aiText: out });
+    const out = await api.polishDraft(note.content, style);
+    const patch = { aiText: out };
+    // 再次润色时保留上一版润色稿，可用「用回上一版」切回
+    if (String(note.aiText || '').trim()) patch.aiPrevText = note.aiText;
+    store.updateNote(noteId, patch);
+    if (state.aiEdit && state.aiEdit.noteId === noteId) state.aiEdit = null;
     ok = true;
   } catch (e) {
     state.errors.polish = e.message || String(e);
@@ -937,29 +997,52 @@ function renderNoteDetail(id) {
     </div>
   </div>`;
 
-  // 2. AI 润色稿（紧挨原文，一键复制）
+  // 2. AI 润色稿（紧挨原文，一键复制；可手动微调、换风格再润色、保留上一版）
   const polishing = state.busy === 'polish:' + note.id;
   const perr = state.errors.polish;
   const hasText = !!String(note.content || '').trim();
+  const editingAi = !!(state.aiEdit && state.aiEdit.noteId === note.id && note.aiText);
+  const styleChips = api.POLISH_STYLE_LIST.map(
+    (s) =>
+      `<button type="button" class="chip${state.polishStyle === s.id ? ' active' : ''}" data-act="polish-style" data-style="${s.id}">${esc(s.label)}</button>`
+  ).join('');
   html += `<div class="block">
     <div class="block-title"><span>AI 润色稿</span>${note.aiText ? '<span class="badge ai">不改原意 · 已保存</span>' : ''}</div>`;
   if (polishing) {
     html += `<div class="block-body"><p class="muted" style="margin:0">AI 正在润色，请稍候…</p></div>`;
+  } else if (editingAi) {
+    html += `<textarea id="ai-edit" rows="6" aria-label="编辑润色稿">${esc(state.aiEdit.text)}</textarea>
+      <div class="row mt12">
+        <button class="btn primary" type="button" data-act="ai-edit-save">保存润色稿</button>
+        <button class="btn" type="button" data-act="ai-edit-cancel">取消</button>
+      </div>`;
   } else if (note.aiText) {
     html += `<div class="block-body ai"><p class="note-text">${esc(note.aiText)}</p></div>`;
   } else {
     html += `<div class="block-body"><p class="muted" style="margin:0">还没有润色稿。点下方按钮，AI 会补全语句、理顺逻辑、修正语病，不改原意。</p></div>`;
   }
   if (perr) html += `<div class="error">${esc(perr)}</div>`;
-  html += `<div class="row mt12">
+  if (hasText && !editingAi) {
+    html += `<div class="style-row mt12"><span class="muted">润色风格</span><div class="chips" role="group" aria-label="润色风格">${styleChips}</div></div>`;
+  }
+  if (!editingAi) {
+    html += `<div class="row mt12">
       ${
         note.aiText
           ? `<button class="btn primary" type="button" data-act="note-copy-ai" data-id="${escAttr(note.id)}">复制润色稿</button>
-      <button class="btn" type="button" data-act="polish" data-id="${escAttr(note.id)}"${polishing ? ' disabled' : ''}>${polishing ? '生成中…' : '重新润色'}</button>`
+      <button class="btn" type="button" data-act="ai-edit-start" data-id="${escAttr(note.id)}"${polishing ? ' disabled' : ''}>编辑润色稿</button>
+      <button class="btn" type="button" data-act="polish" data-id="${escAttr(note.id)}"${polishing ? ' disabled' : ''}>${polishing ? '生成中…' : '再润色一版'}</button>`
           : `<button class="btn primary" type="button" data-act="polish" data-id="${escAttr(note.id)}"${polishing || !hasText ? ' disabled' : ''}>${polishing ? '生成中…' : 'AI 补齐润色'}</button>`
       }
-    </div>
-    <p class="hint">原文与润色稿同时保存、分开显示；对润色稿不满意可重新生成，原文不会被覆盖。${hasText ? '' : '（原始草稿为空时无法润色）'}</p>
+    </div>`;
+    if (note.aiPrevText) {
+      html += `<div class="row mt8">
+        <button class="btn small" type="button" data-act="ai-restore-prev" data-id="${escAttr(note.id)}"${polishing ? ' disabled' : ''}>用回上一版</button>
+        <span class="muted">上一版润色稿已保留，可随时切回</span>
+      </div>`;
+    }
+  }
+  html += `<p class="hint">原文永久保留、润色稿单独保存；润色稿可点「编辑润色稿」手动微调，不会动原始草稿。再润色一版会把当前这版留作「上一版」，可随时用回。${hasText ? '' : '（原始草稿为空时无法润色）'}</p>
   </div>`;
 
   // 2b. 待办提取（从润色稿/原文抽待办，确认后直接设为提醒）
@@ -1121,6 +1204,7 @@ function openNote(id) {
   state.sub = { type: 'note', id };
   state.editingNote = false;
   state.editDraft = null;
+  state.aiEdit = null;
   state.noteRecOpen = false;
   state.errors = {};
   pushHistory();
@@ -1238,6 +1322,7 @@ async function saveAndPolish() {
   state.sub = { type: 'note', id: note.id };
   state.editingNote = false;
   state.editDraft = null;
+  state.aiEdit = null;
   state.errors = {};
   pushHistory();
   window.scrollTo(0, 0);
@@ -1969,12 +2054,14 @@ async function handleBackupImport(file) {
   }
 }
 
-function exportBackup() {
+async function exportBackup() {
   const data = JSON.stringify(store.buildBackup(), null, 2);
-  const ok = downloadText(`随心记-备份-${stamp()}.json`, data, 'application/json;charset=utf-8');
-  if (ok) {
+  const res = await saveTextFile(`随心记-备份-${stamp()}.json`, data, 'application/json;charset=utf-8');
+  if (res === 'shared' || res === 'downloaded') {
     store.markBackupDone();
-    toast('已导出备份 JSON（不含录音与 API Key）：建议存到「文件」或发到自己的微信收藏', 4200);
+    toast(saveResultTip(res, '备份 JSON（不含录音与 API Key）'), 4400);
+  } else if (res === 'cancelled') {
+    toast('已取消导出', 2000);
   } else {
     toast('导出失败，请重试', 3200);
   }
@@ -2020,11 +2107,14 @@ async function exportBackupZip() {
       }
     }
     const zip = await makeZip(files);
-    const ok = downloadBlob(`随心记-备份含录音-${stamp()}.zip`, zip);
-    if (ok) {
+    const res = await saveFile(`随心记-备份含录音-${stamp()}.zip`, zip, '随心记备份（含录音）');
+    if (res === 'shared' || res === 'downloaded') {
       store.markBackupDone();
       const missTip = missing ? `；另有 ${missing} 段录音音频在本机已找不到，未包含` : '';
-      toast(`已导出备份：文字 + ${audioCount} 段录音，共 ${fmtSize(zip.size)}${missTip}`, 4600);
+      const how = res === 'shared' ? '已打开分享面板' : '已下载';
+      toast(`${how}：文字 + ${audioCount} 段录音，共 ${fmtSize(zip.size)}${missTip}`, 4600);
+    } else if (res === 'cancelled') {
+      toast('已取消导出', 2000);
     } else {
       toast('导出失败，请重试', 3200);
     }
@@ -2226,6 +2316,55 @@ async function handleAction(act, el) {
     case 'polish':
       await runPolish(el.dataset.id);
       return;
+    case 'polish-style': {
+      const style = el.dataset.style || 'default';
+      if (state.polishStyle === style) return;
+      state.polishStyle = style;
+      render();
+      return;
+    }
+    case 'ai-edit-start': {
+      const n = store.getNote(el.dataset.id);
+      if (!n || !n.aiText) return;
+      state.aiEdit = { noteId: n.id, text: n.aiText };
+      render();
+      const ta = document.getElementById('ai-edit');
+      if (ta) ta.focus({ preventScroll: true });
+      return;
+    }
+    case 'ai-edit-cancel':
+      state.aiEdit = null;
+      render();
+      return;
+    case 'ai-edit-save': {
+      const cur = state.aiEdit;
+      if (!cur) return;
+      const n = store.getNote(cur.noteId);
+      if (!n) {
+        state.aiEdit = null;
+        render();
+        return;
+      }
+      const text = String(cur.text || '').trim();
+      if (!text) {
+        toast('润色稿不能为空；不想保留可点「取消」');
+        return;
+      }
+      store.updateNote(n.id, { aiText: text });
+      state.aiEdit = null;
+      render();
+      toast('润色稿修改已保存（原始草稿未改动）');
+      return;
+    }
+    case 'ai-restore-prev': {
+      const n = store.getNote(el.dataset.id);
+      if (!n || !n.aiPrevText) return;
+      const curText = n.aiText || '';
+      store.updateNote(n.id, { aiText: n.aiPrevText, aiPrevText: curText });
+      render();
+      toast('已用回上一版（刚才那版也保留着，可再切回）', 3000);
+      return;
+    }
     case 'memory':
       await runMemory(el.dataset.id);
       return;
@@ -2332,8 +2471,8 @@ async function handleAction(act, el) {
     case 'note-export': {
       const n = store.getNote(el.dataset.id);
       if (!n) return;
-      const ok = downloadText(`随心记-笔记-${stamp(new Date(n.createdAt))}.md`, noteToMarkdown(n));
-      toast(ok ? '已导出 Markdown；若未自动下载，可用「复制 Markdown」' : '导出失败，请重试', 3600);
+      const res = await saveTextFile(`随心记-笔记-${stamp(new Date(n.createdAt))}.md`, noteToMarkdown(n));
+      toast(saveResultTip(res, 'Markdown'), res === 'cancelled' ? 2000 : 3600);
       return;
     }
     case 'note-copy': {
@@ -2394,8 +2533,8 @@ async function handleAction(act, el) {
         return;
       }
       const md = minutes.map(minuteToMarkdown).join('\n');
-      const ok = downloadText(`随心记-会议纪要-${stamp()}.md`, md);
-      toast(ok ? `已导出 ${minutes.length} 条纪要（Markdown）；若未自动下载，请逐条复制` : '导出失败，请重试', 3600);
+      const res = await saveTextFile(`随心记-会议纪要-${stamp()}.md`, md);
+      toast(saveResultTip(res, `${minutes.length} 条纪要 Markdown`), res === 'cancelled' ? 2000 : 3600);
       return;
     }
     case 'open-minute':
@@ -2417,8 +2556,8 @@ async function handleAction(act, el) {
     case 'minute-export': {
       const m = store.getMinute(el.dataset.id);
       if (!m) return;
-      const ok = downloadText(`随心记-会议纪要-${stamp(new Date(m.createdAt))}.md`, minuteToMarkdown(m));
-      toast(ok ? '已导出 Markdown；若未自动下载，可用「复制 Markdown」' : '导出失败，请重试', 3600);
+      const res = await saveTextFile(`随心记-会议纪要-${stamp(new Date(m.createdAt))}.md`, minuteToMarkdown(m));
+      toast(saveResultTip(res, 'Markdown'), res === 'cancelled' ? 2000 : 3600);
       return;
     }
     case 'minute-copy': {
@@ -2464,7 +2603,7 @@ async function handleAction(act, el) {
       return;
     }
     case 'export-backup':
-      exportBackup();
+      await exportBackup();
       return;
     case 'export-backup-zip':
       await exportBackupZip();
@@ -2515,6 +2654,8 @@ $('#view').addEventListener('input', (e) => {
     refreshNoteList();
   } else if (t.id === 'edit-content') {
     if (state.editDraft) state.editDraft.content = t.value;
+  } else if (t.id === 'ai-edit') {
+    if (state.aiEdit) state.aiEdit.text = t.value;
   } else if (t.id === 'min-time') {
     state.minuteForm.time = t.value;
   } else if (t.id === 'min-att') {
@@ -2614,11 +2755,13 @@ $('#tabbar').addEventListener('click', (e) => {
   state.sub = null;
   state.editingNote = false;
   state.editDraft = null;
+  state.aiEdit = null;
   state.editingMinute = false;
   state.minuteEdit = null;
   state.errors = {};
   render();
   window.scrollTo(0, 0);
+  if (tab === 'record') focusDraft();
 });
 
 window.addEventListener('popstate', () => {
@@ -2631,6 +2774,7 @@ window.addEventListener('popstate', () => {
     state.sub = null;
     state.editingNote = false;
     state.editDraft = null;
+    state.aiEdit = null;
     state.editingMinute = false;
     state.minuteEdit = null;
     state.errors = {};
@@ -2711,6 +2855,28 @@ async function checkRemoteVersion(force) {
   }
 }
 
+// ---------------- 键盘适配 / 自动聚焦 ----------------
+/** 记录页自动聚焦草稿框（在用户点击标签的手势里调用，iOS 才会弹键盘） */
+function focusDraft() {
+  if (state.recActive) return;
+  const ta = document.getElementById('draft');
+  if (!ta) return;
+  try {
+    ta.focus({ preventScroll: true });
+  } catch (e) {
+    ta.focus();
+  }
+}
+
+/** iOS 键盘弹起时可视区域变矮：算出被键盘占掉的高度写到 --kb，底部标签栏、提示、撤销条一起抬到键盘上方 */
+function syncKeyboard() {
+  const vv = window.visualViewport;
+  if (!vv) return;
+  const gap = Math.round(window.innerHeight - vv.height - vv.offsetTop);
+  const kb = gap > 80 ? gap : 0; // 小于 80px 的多半是浏览器工具栏收缩，忽略
+  document.documentElement.style.setProperty('--kb', kb + 'px');
+}
+
 // ---------------- 启动 ----------------
 function init() {
   state.minuteForm = { time: localDatetimeValue(new Date()), attendees: '' };
@@ -2739,6 +2905,18 @@ function init() {
   });
   // 第一次触摸屏幕时解锁音频上下文，保证提醒到点时能响铃（iOS 要求先有用户手势）
   document.addEventListener('pointerdown', () => unlockAudio(), { passive: true });
+  // 键盘抬升：iOS 键盘弹起后可视区域变矮，把底部标签栏抬到键盘上方，别挡住按钮
+  syncKeyboard();
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', syncKeyboard);
+    window.visualViewport.addEventListener('scroll', syncKeyboard);
+  }
+  window.addEventListener('resize', syncKeyboard);
+  // 离线提示：离线时记录照常保存，只是润色/转写要等联网
+  const offlineTip = () => toast('当前离线：记录照常保存，联网后再润色、转写', 4200);
+  window.addEventListener('offline', offlineTip);
+  window.addEventListener('online', () => toast('网络已恢复', 2400));
+  if (!navigator.onLine) setTimeout(offlineTip, 800);
   // 定时提醒：每 3 秒检查一次，页面切回前台也会立即检查
   reminders.start(() => store.getNotes(), onReminderDue);
   // 关掉 App 期间到点、还没处理的提醒：重新打开时补上（全屏卡片 + 响铃）

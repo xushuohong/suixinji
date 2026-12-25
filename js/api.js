@@ -8,6 +8,31 @@ const POLISH_SYSTEM = `你是速记整理助手。用户给你一段在会议或
 3. 严格保留原意和全部信息点：不得改变意思，不得增加原文没有的事实、人名、数字、结论，不得删减要点；不确定的地方保留原样，不要编造；
 4. 不要添加标题、评论、解释或任何前后缀，只输出整理后的正文。`;
 
+// 润色风格（写给提示词的第 5 条要求；默认不加任何偏好）
+const POLISH_STYLES = {
+  default: { label: '默认', tip: '' },
+  short: {
+    label: '精简',
+    tip: '风格要求（精简）：在保留全部信息点和原意的前提下压缩篇幅，去掉重复、口水话和铺垫，句子更短更干练；不得删减要点。',
+  },
+  formal: {
+    label: '正式',
+    tip: '风格要求（正式）：改成书面、正式的表达，适合汇报、邮件或转述给领导；保持第一人称原意，不增加称谓、称呼或材料里没有的信息。',
+  },
+  oral: {
+    label: '保留口语',
+    tip: '风格要求（保留口语）：保留原来的口语风格和说话习惯，只去掉「嗯、啊、那个、就是说」等口头禅、补齐标点、修正明显错别字，不要改成书面腔。',
+  },
+};
+
+/** 供界面展示的润色风格列表 */
+export const POLISH_STYLE_LIST = Object.keys(POLISH_STYLES).map((id) => ({ id, label: POLISH_STYLES[id].label }));
+
+function polishSystem(style) {
+  const s = POLISH_STYLES[style] || POLISH_STYLES.default;
+  return s.tip ? POLISH_SYSTEM + '\n5. ' + s.tip : POLISH_SYSTEM;
+}
+
 const MINUTES_SYSTEM = `你是会议纪要整理助手。请仅依据用户提供的速记笔记与录音转写材料，整理成结构化会议纪要，不得编造材料中没有的事实、人名、数字或时间。
 严格只输出一个 JSON 对象，不要输出解释文字，不要使用代码块。格式如下：
 {"topics":["议题"],"points":["要点"],"todos":["待办事项"],"conclusions":["结论"]}
@@ -70,43 +95,73 @@ function asrUrl(baseUrl) {
   return /\/audio\/transcriptions$/.test(b) ? b : b + '/audio/transcriptions';
 }
 
-async function requestJson(url, options = {}, timeoutMs = 90000) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  let res;
-  try {
-    res = await fetch(url, { ...options, signal: ctrl.signal });
-  } catch (err) {
-    if (err && err.name === 'AbortError') {
-      throw new Error('请求超时，请检查网络后重试');
-    }
-    throw new Error(
-      '网络请求失败：请检查网络，或该服务不允许浏览器直连（跨域 CORS）。可改用支持浏览器直连的服务商，或按「部署说明」搭一个转发代理。'
-    );
-  } finally {
-    clearTimeout(timer);
-  }
+const RETRY_DELAY_MS = 1500;
 
-  const raw = await res.text();
-  if (!res.ok) {
-    let msg = raw;
+/** 这些状态码属于服务端临时问题，值得自动重试一次（Key 无效、地址错等不重试） */
+function retriableStatus(status) {
+  return status === 429 || (status >= 500 && status <= 599);
+}
+
+function httpError(status, msg) {
+  if (status === 401) return new Error('接口返回 401：API Key 无效或未填写（' + msg + '）');
+  if (status === 404) return new Error('接口返回 404：地址或模型名不正确，请检查 Base URL 与模型名（' + msg + '）');
+  if (status === 429) return new Error('接口返回 429：请求过于频繁或额度不足（' + msg + '）');
+  return new Error('接口返回 ' + status + '：' + msg);
+}
+
+/**
+ * 请求 JSON 接口：遇到网络错误、超时、429、5xx 时自动等 1.5 秒重试一次；
+ * 401（Key 无效）、404（地址/模型错）等确定性错误不重试，直接抛出。
+ */
+async function requestJson(url, options = {}, timeoutMs = 90000) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
+    // 重试时最多再等 60 秒，避免“首请求超时 + 重试又超时”把等待拉得过长
+    const wait = attempt > 0 ? Math.min(timeoutMs, 60000) : timeoutMs;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), wait);
+    let res = null;
+    let err = null;
     try {
-      const j = JSON.parse(raw);
-      msg = (j.error && (j.error.message || j.error)) || j.message || raw;
+      res = await fetch(url, { ...options, signal: ctrl.signal });
     } catch (e) {
-      /* 非 JSON 错误体，保留原文 */
+      err = e;
+    } finally {
+      clearTimeout(timer);
     }
-    msg = String(msg).slice(0, 200);
-    if (res.status === 401) throw new Error('接口返回 401：API Key 无效或未填写（' + msg + '）');
-    if (res.status === 404) throw new Error('接口返回 404：地址或模型名不正确，请检查 Base URL 与模型名（' + msg + '）');
-    if (res.status === 429) throw new Error('接口返回 429：请求过于频繁或额度不足（' + msg + '）');
-    throw new Error('接口返回 ' + res.status + '：' + msg);
+    if (err) {
+      const aborted = !!(err && err.name === 'AbortError');
+      lastErr = aborted
+        ? new Error('请求超时，请检查网络后重试')
+        : new Error('网络请求失败：请检查网络，或该服务不允许浏览器直连（跨域 CORS）。可改用支持浏览器直连的服务商，或按「部署说明」搭一个转发代理。');
+      if (attempt === 0) continue;
+      throw lastErr;
+    }
+
+    const raw = await res.text();
+    if (!res.ok) {
+      let msg = raw;
+      try {
+        const j = JSON.parse(raw);
+        msg = (j.error && (j.error.message || j.error)) || j.message || raw;
+      } catch (e) {
+        /* 非 JSON 错误体，保留原文 */
+      }
+      msg = String(msg).slice(0, 200);
+      if (retriableStatus(res.status) && attempt === 0) {
+        lastErr = httpError(res.status, msg);
+        continue;
+      }
+      throw httpError(res.status, msg);
+    }
+    try {
+      return JSON.parse(raw);
+    } catch (e) {
+      throw new Error('接口返回的内容不是 JSON：' + raw.slice(0, 160));
+    }
   }
-  try {
-    return JSON.parse(raw);
-  } catch (e) {
-    throw new Error('接口返回的内容不是 JSON：' + raw.slice(0, 160));
-  }
+  throw lastErr || new Error('请求失败，请重试');
 }
 
 function textConfig() {
@@ -162,14 +217,15 @@ export function formatTime(value) {
 /**
  * AI 补齐润色：只整理用户选中的这条笔记的原始草稿，不传 AI 稿，避免反复改写
  * @param {string} content 原始草稿
+ * @param {'default'|'short'|'formal'|'oral'} [style] 润色风格（默认只理顺，不改变语气）
  * @returns {Promise<string>} 优化后的正文
  */
-export async function polishDraft(content) {
+export async function polishDraft(content, style = 'default') {
   const text = String(content || '').trim();
   if (!text) throw new Error('这条笔记没有文字内容，无法润色');
   const out = await chat(
     [
-      { role: 'system', content: POLISH_SYSTEM },
+      { role: 'system', content: polishSystem(style) },
       { role: 'user', content: '速记草稿：\n' + text },
     ],
     { temperature: 0.25, timeoutMs: 90000 }

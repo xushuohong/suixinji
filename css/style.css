@@ -1046,3 +1046,33 @@ select:focus {
   font-size: 12px;
   line-height: 1.55;
 }
+
+/* ---------- v11：键盘抬升 / 润色风格 / 润色稿编辑 ---------- */
+.tabbar {
+  bottom: var(--kb, 0px);
+}
+
+.view {
+  padding-bottom: calc(88px + env(safe-area-inset-bottom) + var(--kb, 0px));
+}
+
+.toast,
+.undo-bar {
+  bottom: calc(78px + env(safe-area-inset-bottom) + var(--kb, 0px));
+}
+
+.style-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.style-row .chips {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+#ai-edit {
+  min-height: 120px;
+}
