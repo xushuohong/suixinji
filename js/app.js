@@ -21,7 +21,7 @@ const { formatTime } = api;
 const $ = (sel, root = document) => root.querySelector(sel);
 
 // 应用版本（与 version.json、sw.js 的 VERSION 对应；发版时一起加 1）
-const APP_VERSION = '13';
+const APP_VERSION = '14';
 
 // 所有录音入口统一的 iOS 限制提示（长录音建议用系统语音备忘录）
 const REC_IOS_TIP =
@@ -2237,7 +2237,7 @@ function renderSettings() {
   const s = store.getSettings();
   const asrReuse = !!s.asr.reuseText;
   const customTags = store.getCustomTags();
-  const theme = (s.ui && s.ui.theme) || 'auto';
+  const theme = (s.ui && s.ui.theme) === 'dark' ? 'dark' : 'light';
 
   const textCard = `<div class="card" style="margin-top:8px">
       <label class="field-label" for="set-text-preset">服务商预设</label>
@@ -2326,8 +2326,7 @@ function renderSettings() {
       <p class="hint">开启后，每次 AI 润色、转写、回忆整理、待办提取、生成纪要前都会弹窗确认，避免无意中把内容发给模型服务。</p>
       <label class="field-label mt12" for="set-theme">外观</label>
       <select id="set-theme" data-setting="ui.theme">
-        <option value="auto"${theme === 'auto' ? ' selected' : ''}>跟随系统</option>
-        <option value="light"${theme === 'light' ? ' selected' : ''}>浅色</option>
+        <option value="light"${theme === 'light' ? ' selected' : ''}>浅色（默认）</option>
         <option value="dark"${theme === 'dark' ? ' selected' : ''}>深色</option>
       </select>
     </div>
@@ -2671,16 +2670,11 @@ function shareFriendText() {
   );
 }
 
-/** 解析当前应使用的主题：light / dark（跟随系统时读 matchMedia） */
+/** 解析当前应使用的主题：只有用户主动选「深色」才用深色，其余（含旧数据里的 auto）一律浅色 */
 function resolvedTheme() {
   const s = store.getSettings();
-  const pref = (s.ui && s.ui.theme) || 'auto';
-  if (pref === 'dark' || pref === 'light') return pref;
-  try {
-    return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-  } catch (e) {
-    return 'light';
-  }
+  const pref = (s.ui && s.ui.theme) || 'light';
+  return pref === 'dark' ? 'dark' : 'light';
 }
 
 function applyTheme() {
@@ -3855,19 +3849,6 @@ function consumeUrlText() {
 // ---------------- 启动 ----------------
 function init() {
   applyTheme();
-  try {
-    if (window.matchMedia) {
-      const mq = window.matchMedia('(prefers-color-scheme: dark)');
-      if (mq.addEventListener) {
-        mq.addEventListener('change', () => {
-          const s = store.getSettings();
-          if (((s.ui && s.ui.theme) || 'auto') === 'auto') applyTheme();
-        });
-      }
-    }
-  } catch (e) {
-    /* 忽略 */
-  }
   state.minuteForm = { time: localDatetimeValue(new Date()), attendees: '', topics: '' };
   const fromUrl = consumeUrlText();
   if ('serviceWorker' in navigator) {

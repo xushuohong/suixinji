@@ -29,7 +29,7 @@ export const DEFAULT_SETTINGS = {
     confirmKey: false,
   },
   ui: {
-    theme: 'auto',
+    theme: 'light',
   },
 };
 
