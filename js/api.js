@@ -309,6 +309,11 @@ export async function organizeMemory(note) {
   return out.replace(/^```[a-z]*\s*/i, '').replace(/\s*```$/, '').trim();
 }
 
+/** 语音输入前预检：转写配置是否已填写（未填会抛出中文提示，避免白说一段话） */
+export function assertAsrReady() {
+  asrConfig();
+}
+
 /**
  * 语音转文字：上传音频到 OpenAI 兼容的 /audio/transcriptions
  * @param {Blob} blob 音频数据

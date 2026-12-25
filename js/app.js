@@ -2,6 +2,15 @@
 import * as store from './store.js';
 import * as api from './api.js';
 import { Recorder, extForMime } from './recorder.js';
+import {
+  Reminders,
+  fmtRemind,
+  parseLocalDatetime,
+  playAlarm,
+  unlockAudio,
+  systemNotify,
+  buildReminderIcs,
+} from './remind.js';
 
 const { formatTime } = api;
 
@@ -25,21 +34,23 @@ const ASR_PRESETS = [
 
 // ---------------- 状态 ----------------
 const recorder = new Recorder();
+const reminders = new Reminders();
 
 const state = {
   tab: 'record',
   sub: null, // { type: 'note'|'minute', id }
   draft: store.getDraft(),
   noteFilter: { q: '', tag: '全部' },
-  // 录音
+  // 录音 / 语音输入
   recActive: false,
   recStarting: false,
   recSaving: false,
-  recTarget: null, // { type:'page' } | { type:'note', noteId }
-  recToolsOpen: false, // 记录页的「录音转文字」折叠区是否展开
+  recTarget: null, // { type:'voice' } | { type:'note', noteId }
   noteRecOpen: false, // 笔记详情里「录音与转写」可选区是否展开
   recTimer: null,
-  pending: null, // 刚录完/上传的录音卡片 { noteId, recId }
+  pending: null, // 刚上传的音频卡片 { noteId, recId }
+  // 定时提醒
+  alerts: [], // 正在等用户处理的到期提醒（noteId 列表，最多显示第一条）
   // 异步任务
   busy: null, // 'polish:<noteId>' | 'asr:<recId>' | 'minutes'
   errors: {},
@@ -123,6 +134,30 @@ function noteTitle(note) {
   if (t) return t;
   if (note.recordings && note.recordings.length) return '（录音笔记）';
   return '（空白笔记）';
+}
+
+/** 提醒时展示的内容：优先用润色稿（通顺），没有再用原始草稿 */
+function remindLabel(note, max = 42) {
+  const text = String(note.aiText || '').trim() || String(note.content || '').trim();
+  return firstLine(text, max) || '（无文字笔记）';
+}
+
+/** 笔记详情里提醒时间输入框的默认值：已设提醒用原时间，否则默认 1 小时后 */
+function remindInputValue(note) {
+  if (note.remindAt) {
+    const d = new Date(note.remindAt);
+    if (!isNaN(d.getTime())) return localDatetimeValue(d);
+  }
+  const d = new Date(Date.now() + 60 * 60 * 1000);
+  d.setSeconds(0, 0);
+  return localDatetimeValue(d);
+}
+
+/** 是否到了提醒时间 */
+function isRemindDue(note) {
+  if (!note || !note.remindAt) return false;
+  const t = new Date(note.remindAt).getTime();
+  return !isNaN(t) && t <= Date.now();
 }
 
 function sortDesc(list, field = 'createdAt') {
@@ -299,7 +334,20 @@ function isRecBusy() {
 }
 
 // ---------------- 录音 ----------------
-function recPanelHtml() {
+function recPanelHtml(kind = 'note') {
+  if (kind === 'voice') {
+    return `<div class="rec-panel" id="rec-panel">
+    <div class="row between">
+      <div class="rec-timer" id="rec-timer">${esc(fmtDur(recorder.elapsed()))}</div>
+      <span class="muted"><span class="rec-dot"></span>正在听你说话</span>
+    </div>
+    <p class="warn mt12">说完点下方「说完了，转文字」，会自动转成文字、保存并润色。请保持本页在前台；锁屏、切后台或来电可能中断录音。</p>
+    <div class="row mt12">
+      <button class="btn primary grow" type="button" data-act="rec-stop">说完了，转文字</button>
+      <button class="btn" type="button" data-act="voice-cancel">取消</button>
+    </div>
+  </div>`;
+  }
   return `<div class="rec-panel" id="rec-panel">
     <div class="row between">
       <div class="rec-timer" id="rec-timer">${esc(fmtDur(recorder.elapsed()))}</div>
@@ -324,6 +372,50 @@ function syncRecTimer() {
   state.recTimer = setInterval(tick, 250);
 }
 
+// 记录页「语音输入」：先检查转写配置，再录音；说完后转文字、追加进草稿，并自动保存 + 润色
+async function startVoice() {
+  if (isRecBusy()) return;
+  if (state.busy) {
+    toast('正在处理中，请稍候');
+    return;
+  }
+  delete state.errors.voice;
+  try {
+    api.assertAsrReady();
+  } catch (e) {
+    state.errors.voice = e.message || String(e);
+    render();
+    toast(state.errors.voice, 3600);
+    return;
+  }
+  state.recStarting = true;
+  render();
+  try {
+    await recorder.start();
+    state.recActive = true;
+    state.recTarget = { type: 'voice' };
+  } catch (e) {
+    state.errors.voice = e.message || String(e);
+  } finally {
+    state.recStarting = false;
+  }
+  render();
+}
+
+async function cancelVoice() {
+  if (!state.recActive || !state.recTarget || state.recTarget.type !== 'voice') return;
+  state.recActive = false;
+  state.recTarget = null;
+  syncRecTimer();
+  render();
+  try {
+    await recorder.stop();
+  } catch (e) {
+    /* 忽略：只是取消 */
+  }
+  toast('已取消语音输入');
+}
+
 async function startRecording(target) {
   if (isRecBusy()) return;
   state.recStarting = true;
@@ -344,10 +436,12 @@ async function startRecording(target) {
 async function stopRecording(autoResult) {
   if (!state.recActive) return;
   const target = state.recTarget;
+  const isVoice = !!(target && target.type === 'voice');
+  const errKey = isVoice ? 'voice' : 'rec';
   state.recActive = false;
   state.recTarget = null;
-  state.recSaving = true;
-  delete state.errors.rec;
+  if (!isVoice) state.recSaving = true;
+  delete state.errors[errKey];
   syncRecTimer();
   render();
 
@@ -357,15 +451,40 @@ async function stopRecording(autoResult) {
       result = await recorder.stop();
     } catch (e) {
       state.recSaving = false;
-      state.errors.rec = '停止录音失败：' + (e.message || e);
+      state.errors[errKey] = '停止录音失败：' + (e.message || e);
       render();
       return;
     }
   }
   if (!result || !result.size) {
     state.recSaving = false;
-    state.errors.rec = '没有录到声音（音频为空）' + (result && result.aborted ? '，录音可能被系统打断' : '') + '。请检查麦克风权限后重试。';
+    state.errors[errKey] = '没有录到声音（音频为空）' + (result && result.aborted ? '，录音可能被系统打断' : '') + '。请检查麦克风权限后重试。';
     render();
+    return;
+  }
+
+  // 语音输入：不保存音频文件，转成文字追加到草稿，再自动保存并润色（原文保留为转写文字）
+  if (isVoice) {
+    state.busy = 'voice';
+    render();
+    let text = '';
+    try {
+      const ext = extForMime(result.mime);
+      text = await api.transcribeAudio(result.blob, 'voice.' + ext);
+    } catch (e) {
+      state.busy = null;
+      state.errors.voice = '转文字失败：' + (e.message || e) + '（也可以直接打字，或检查「设置」里的语音转写配置）';
+      render();
+      return;
+    }
+    state.busy = null;
+    const prev = String(state.draft.content || '').replace(/\s+$/, '');
+    const said = String(text || '').trim();
+    state.draft.content = prev ? prev + '\n' + said : said;
+    store.saveDraft(state.draft);
+    if (result.aborted) toast('录音被系统打断，已把中断前的话转成文字', 3400);
+    else toast('已转成文字，正在润色…', 2600);
+    await saveAndPolish();
     return;
   }
 
@@ -404,16 +523,7 @@ async function stopRecording(autoResult) {
       render();
       toast(result.aborted ? '录音被系统打断，已保存中断前的内容' : '录音已保存到这条笔记', 3200);
     } else {
-      const note = store.addNote({ content: state.draft.content, tag: state.draft.tag, recordings: [recMeta] });
-      state.draft = { content: '', tag: state.draft.tag };
-      store.saveDraft(state.draft);
-      state.recSaving = false;
-      state.pending = { noteId: note.id, recId: audioId };
-      state.recToolsOpen = false;
-      delete state.errors['asr:' + audioId];
-      render();
-      if (result.aborted) toast('录音被系统打断（如来电、切后台或锁屏），已保存中断前的内容', 3600);
-      else if (result.backgrounded) toast('提示：录音期间页面曾进入后台或锁屏，请试听确认是否完整', 3600);
+      throw new Error('未知的录音目标');
     }
   } catch (e) {
     state.recSaving = false;
@@ -592,6 +702,10 @@ function notesListHtml() {
       const hasText = !!String(n.content || '').trim();
       const preview = hasText ? n.content : recs.length ? '（录音笔记，暂无文字）' : '（空白笔记）';
       const badges = [];
+      if (n.remindAt && !n.remindDone) {
+        const due = isRemindDue(n);
+        badges.push(`<span class="badge remind${due ? ' due' : ''}">提醒 ${esc(fmtRemind(n.remindAt))}</span>`);
+      }
       if (n.aiText) badges.push('<span class="badge ai">已润色</span>');
       if (recs.length) badges.push(`<span class="badge">录音 ${recs.length}</span>`);
       if (hasTranscript) badges.push('<span class="badge">转写</span>');
@@ -692,7 +806,36 @@ function renderNoteDetail(id) {
     <p class="hint">原文与润色稿同时保存、分开显示；对润色稿不满意可重新生成，原文不会被覆盖。${hasText ? '' : '（原始草稿为空时无法润色）'}</p>
   </div>`;
 
-  // 3. 录音与转写（可选，放在文字之后；没有录音时收起，保持备忘录的简洁）
+  // 3. 定时提醒（到点弹窗响铃；也可生成 .ics 交给系统日历，锁屏也能提醒）
+  const remindSet = !!(note.remindAt && !note.remindDone);
+  const remindDue = isRemindDue(note);
+  const nowH = new Date().getHours();
+  const tonightLabel = nowH < 20 ? '今晚 20:00' : '明晚 20:00';
+  const tonightDay = nowH < 20 ? '' : ' data-day="1"';
+  html += `<div class="block" id="remind-block">
+    <div class="block-title"><span>定时提醒</span>${remindSet ? `<span class="badge remind${remindDue ? ' due' : ''}">${esc(fmtRemind(note.remindAt))}</span>` : ''}</div>`;
+  if (remindSet) {
+    html += `<p class="muted" style="margin:0 0 8px">已设定：${esc(formatTime(note.remindAt))}。到点会弹提醒并响铃（页面开着才有效）；要锁屏也提醒，点「添加到系统日历」。</p>
+      <div class="row">
+        <button class="btn small" type="button" data-act="remind-done" data-id="${escAttr(note.id)}">完成</button>
+        <button class="btn small" type="button" data-act="remind-ics" data-id="${escAttr(note.id)}">添加到系统日历</button>
+        <button class="btn small danger" type="button" data-act="remind-clear" data-id="${escAttr(note.id)}">清除提醒</button>
+      </div>`;
+  }
+  html += `<div class="row mt12">
+      <input id="remind-at" class="grow" type="datetime-local" value="${escAttr(remindInputValue(note))}" aria-label="提醒时间">
+      <button class="btn${remindSet ? '' : ' primary'}" type="button" data-act="remind-set" data-id="${escAttr(note.id)}">${remindSet ? '修改时间' : '设置提醒'}</button>
+    </div>
+    <div class="chips mt8">
+      <button class="chip" type="button" data-act="remind-quick" data-id="${escAttr(note.id)}" data-min="30">30 分钟后</button>
+      <button class="chip" type="button" data-act="remind-quick" data-id="${escAttr(note.id)}" data-min="60">1 小时后</button>
+      <button class="chip" type="button" data-act="remind-quick" data-id="${escAttr(note.id)}" data-tod="20:00"${tonightDay}>${tonightLabel}</button>
+      <button class="chip" type="button" data-act="remind-quick" data-id="${escAttr(note.id)}" data-tod="09:00" data-day="1">明早 9:00</button>
+    </div>
+    <p class="hint">到点会在这台手机上弹窗、响铃并发系统通知（只在本页打开时有效）。要锁屏也能叫醒你：点「添加到系统日历」，打开下载的 .ics 加入 iPhone 日历，用系统闹钟提醒。</p>
+  </div>`;
+
+  // 4. 录音与转写（可选，放在文字之后；没有录音时收起，保持备忘录的简洁）
   const recs = note.recordings || [];
   if (!recs.length && !state.noteRecOpen) {
     html += `<div class="block"><div class="row between"><span class="muted">没有录音</span><button class="btn link" type="button" data-act="toggle-note-rec">录音与转写（可选）</button></div></div>`;
@@ -837,40 +980,39 @@ function renderRecord() {
   const tagChips = store.TAGS.map(
     (t) => `<button type="button" class="chip${state.draft.tag === t ? ' active' : ''}" data-act="draft-tag" data-tag="${t}">${t}</button>`
   ).join('');
+  const voiceBusy = state.busy === 'voice';
+  const anyBusy = !!state.busy;
 
   let html = `<div class="chips" role="group" aria-label="笔记标签">${tagChips}</div>
-    <textarea id="draft" class="mt12" rows="7" placeholder="随手写，不用通顺、不用完整……&#10;写完点「AI 润色并保存」，原文永久保留" autocomplete="off">${esc(state.draft.content)}</textarea>
-    <div class="row mt12">
-      <button class="btn primary grow" type="button" data-act="save-polish">AI 润色并保存</button>
-      <button class="btn" type="button" data-act="save-note">只保存原文</button>
-    </div>
-    <p class="hint">原文与润色稿分开保存，润色只补全语句、理顺逻辑、修正语病，不改原意、不覆盖原文。输入内容会自动暂存。</p>`;
+    ${upcomingRemindersHtml()}
+    <textarea id="draft" class="mt12" rows="7" placeholder="随手写，不用通顺、不用完整……&#10;也可以点下方「语音输入」说一段，自动转成文字并润色" autocomplete="off">${esc(state.draft.content)}</textarea>`;
 
-  // 录音 / 导入音频转文字：可选功能，默认收起，不打扰「打开就写」
-  if (state.recActive && state.recTarget && state.recTarget.type === 'page') {
-    html += recPanelHtml();
-  } else if (state.recSaving) {
-    html += `<div class="card"><p class="muted" style="margin:0">正在保存录音…</p></div>`;
-  } else if (state.recToolsOpen) {
-    html += `<div class="card" id="rec-tools">
-      <div class="row">
-        <button class="btn grow" type="button" data-act="rec-start"${state.recStarting ? ' disabled' : ''}>${state.recStarting ? '等待麦克风授权…' : '录一段音'}</button>
-        <button class="btn grow" type="button" data-act="upload-audio">导入音频转文字</button>
-      </div>
-      <p class="hint">网页录音时若 iPhone 锁屏、切后台或来电会中断（已录到的部分会自动保存）。要锁屏录整段对话：用系统「语音备忘录」录完 → 分享「存储到文件」→ 回来点「导入音频转文字」。录音前请确认现场允许录音。</p>
-      <input type="file" id="audio-file" class="visually-hidden" accept="audio/*,.m4a,.mp3,.wav,.aac,.webm,.ogg,.amr,.flac" tabindex="-1" aria-hidden="true">
-    </div>`;
-  } else if (state.errors.rec) {
-    html += `<div class="error">${esc(state.errors.rec)}</div>`;
+  // 语音输入：点一下开录，说完点「说完了，转文字」→ 转文字 → 保存原文 → 自动润色
+  if (state.recActive && state.recTarget && state.recTarget.type === 'voice') {
+    html += recPanelHtml('voice');
+  } else if (voiceBusy) {
+    html += `<div class="card"><p class="muted" style="margin:0">正在把语音转成文字…</p></div>`;
+  } else if (state.recStarting) {
+    html += `<div class="card"><p class="muted" style="margin:0">等待麦克风授权…</p></div>`;
+  } else {
+    html += `<button class="btn block mt12" type="button" data-act="voice-start"${anyBusy ? ' disabled' : ''}>语音输入（说完自动转文字并润色）</button>`;
   }
+  if (state.errors.voice) html += `<div class="error">${esc(state.errors.voice)}</div>`;
+
+  html += `<div class="row mt12">
+      <button class="btn primary grow" type="button" data-act="save-polish"${anyBusy ? ' disabled' : ''}>AI 润色并保存</button>
+      <button class="btn" type="button" data-act="save-note"${anyBusy ? ' disabled' : ''}>只保存原文</button>
+    </div>
+    <p class="hint">${voiceBusy ? '正在转写，请稍候……' : '原文与润色稿分开保存，润色只补全语句、理顺逻辑、修正语病，不改原意、不覆盖原文。输入内容会自动暂存。语音输入时请确认现场允许录音；录音时保持本页在前台。'}</p>`;
 
   html += pendingHtml();
 
   html += `<div class="row mt12">
-      <button class="btn link" type="button" data-act="toggle-rec" aria-expanded="${state.recToolsOpen ? 'true' : 'false'}">${state.recToolsOpen ? '收起录音转文字' : '录音转文字（可选）'}</button>
+      <button class="btn link" type="button" data-act="upload-audio">导入音频文件转文字</button>
       <span class="muted">·</span>
       <button class="btn link" type="button" data-act="go-notes">全部笔记 ›</button>
-    </div>`;
+    </div>
+    <input type="file" id="audio-file" class="visually-hidden" accept="audio/*,.m4a,.mp3,.wav,.aac,.webm,.ogg,.amr,.flac" tabindex="-1" aria-hidden="true">`;
   return html;
 }
 
@@ -910,6 +1052,161 @@ async function saveAndPolish() {
   pushHistory();
   window.scrollTo(0, 0);
   await runPolish(note.id);
+}
+
+// ---------------- 定时提醒 ----------------
+async function ensureNotify(showToast) {
+  if (!('Notification' in window)) {
+    if (showToast) toast('当前环境不支持系统通知；页面打开时仍会弹窗提醒并响铃', 3600);
+    return 'unsupported';
+  }
+  let perm = Notification.permission;
+  if (perm === 'default') {
+    try {
+      perm = await Notification.requestPermission();
+    } catch (e) {
+      perm = 'default';
+    }
+  }
+  if (showToast) {
+    if (perm === 'granted') toast('系统通知已开启');
+    else if (perm === 'denied') toast('系统通知被拒绝：可在 iPhone「设置 → 通知 → 随心记」里开启', 3800);
+    else toast('未开启系统通知，页面内仍会弹窗提醒', 3200);
+  }
+  return perm;
+}
+
+function notifyStatusText() {
+  if (!('Notification' in window)) {
+    return '当前环境不支持系统通知：页面打开时会弹窗提醒并响铃；要锁屏也提醒，请用笔记里的「添加到系统日历」。';
+  }
+  const p = Notification.permission;
+  if (p === 'granted') return '系统通知已开启：提醒到点时，若页面在前台或刚切回，会弹出系统通知并响铃。';
+  if (p === 'denied') return '系统通知被拒绝：可到 iPhone「设置 → 通知 → 随心记」重新开启；否则只在页面内提醒。';
+  return '系统通知未开启：点下方按钮开启（iOS 需 16.4 及以上，并已添加到主屏幕）。';
+}
+
+function onReminderDue(note) {
+  store.updateNote(note.id, { remindFired: true, remindFiredAt: new Date().toISOString() });
+  if (!state.alerts.includes(note.id)) state.alerts.push(note.id);
+  try {
+    playAlarm();
+  } catch (e) {
+    /* 忽略：没有声音也还有弹条 */
+  }
+  try {
+    systemNotify('随心记提醒 · ' + fmtRemind(note.remindAt), remindLabel(note, 60), 'sxj-' + note.id);
+  } catch (e) {
+    /* 忽略 */
+  }
+  renderAlert();
+}
+
+function renderAlert() {
+  const bar = document.getElementById('alert-bar');
+  if (!bar) return;
+  state.alerts = state.alerts.filter((id) => {
+    const n = store.getNote(id);
+    return !!(n && n.remindAt && !n.remindDone);
+  });
+  const id = state.alerts[0];
+  if (!id) {
+    bar.classList.add('hidden');
+    bar.innerHTML = '';
+    return;
+  }
+  const n = store.getNote(id);
+  const more = state.alerts.length > 1 ? `<span class="muted">还有 ${state.alerts.length - 1} 条</span>` : '';
+  bar.innerHTML = `<div class="alert-card" role="alert">
+      <div class="row between"><span class="alert-title">提醒 · ${esc(fmtRemind(n.remindAt))}</span>${more}</div>
+      <div class="alert-body">${esc(remindLabel(n, 120))}</div>
+      <div class="row mt12">
+        <button class="btn small primary" type="button" data-alert="open" data-id="${escAttr(id)}">查看笔记</button>
+        <button class="btn small" type="button" data-alert="snooze" data-id="${escAttr(id)}">10 分钟后再提醒</button>
+        <button class="btn small" type="button" data-alert="done" data-id="${escAttr(id)}">完成</button>
+      </div>
+    </div>`;
+  bar.classList.remove('hidden');
+}
+
+function setRemind(noteId, date) {
+  if (!date || isNaN(date.getTime())) {
+    toast('请先选择提醒时间');
+    return;
+  }
+  if (date.getTime() <= Date.now() + 500) {
+    toast('这个时间已经过去了，请选择将来的时间');
+    return;
+  }
+  if (!store.getNote(noteId)) return;
+  store.updateNote(noteId, { remindAt: date.toISOString(), remindDone: false, remindFired: false });
+  ensureNotify(false).catch(() => {});
+  render();
+  toast('已设置提醒：' + formatTime(date) + '（页面开着才会响）', 3200);
+}
+
+function clearRemind(noteId) {
+  store.updateNote(noteId, { remindAt: null, remindDone: false, remindFired: false });
+  state.alerts = state.alerts.filter((x) => x !== noteId);
+  renderAlert();
+  render();
+  toast('提醒已清除');
+}
+
+function finishRemind(noteId) {
+  store.updateNote(noteId, { remindAt: null, remindDone: true, remindFired: false });
+  state.alerts = state.alerts.filter((x) => x !== noteId);
+  renderAlert();
+  render();
+  toast('已标记完成');
+}
+
+function snoozeRemind(noteId, minutes = 10) {
+  if (!store.getNote(noteId)) return;
+  store.updateNote(noteId, {
+    remindAt: new Date(Date.now() + minutes * 60000).toISOString(),
+    remindDone: false,
+    remindFired: false,
+  });
+  state.alerts = state.alerts.filter((x) => x !== noteId);
+  renderAlert();
+  render();
+  toast(minutes + ' 分钟后再提醒你');
+}
+
+function exportReminderIcs(noteId) {
+  const n = store.getNote(noteId);
+  if (!n || !n.remindAt) {
+    toast('请先设置提醒时间');
+    return;
+  }
+  try {
+    const ics = buildReminderIcs(n, remindLabel(n, 60));
+    const d = new Date(n.remindAt);
+    const ok = downloadText(`随心记-提醒-${stamp(d)}.ics`, ics, 'text/calendar;charset=utf-8');
+    toast(ok ? '已生成 .ics：在 iPhone 上打开并「添加到日历」，锁屏也会提醒' : '生成失败，请重试', 4200);
+  } catch (e) {
+    toast('生成日历提醒失败：' + (e.message || e), 3600);
+  }
+}
+
+function upcomingRemindersHtml() {
+  const list = store
+    .getNotes()
+    .filter((n) => n && n.remindAt && !n.remindDone)
+    .sort((a, b) => new Date(a.remindAt) - new Date(b.remindAt));
+  if (!list.length) return '';
+  const rows = list
+    .slice(0, 3)
+    .map((n) => {
+      const due = isRemindDue(n);
+      return `<button class="remind-row${due ? ' due' : ''}" type="button" data-act="open-note" data-id="${escAttr(n.id)}">
+        <span class="when">${esc(fmtRemind(n.remindAt))}</span>
+        <span class="what">${esc(remindLabel(n, 30))}</span>
+      </button>`;
+    })
+    .join('');
+  return `<div class="remind-strip" aria-label="待提醒">${rows}</div>`;
 }
 
 // ---------------- 会议页 ----------------
@@ -1219,8 +1516,16 @@ function renderSettings() {
 
   return `<div class="set-title" style="margin-top:2px">文本模型（用于 AI 补齐润色、生成纪要）</div>
     ${textCard}
-    <div class="set-title">语音转写（用于录音转文字）</div>
+    <div class="set-title">语音转写（用于语音输入、录音转文字）</div>
     ${asrCard}
+    <div class="set-title">提醒与通知</div>
+    <div class="card" style="margin-top:8px">
+      <p class="muted" id="notify-status" style="margin:0;line-height:1.6">${esc(notifyStatusText())}</p>
+      <div class="row mt12">
+        <button class="btn" type="button" data-act="ask-notify">开启系统通知</button>
+      </div>
+      <p class="hint">提醒计时只在页面打开时工作（iPhone 锁屏或切后台后会暂停网页）。想要锁屏也能被叫醒：在笔记里点「添加到系统日历」，把生成的 .ics 加入系统日历，由系统闹钟提醒，最可靠。</p>
+    </div>
     <div class="set-title">数据与备份</div>
     <div class="card" style="margin-top:8px">
       <p class="muted" id="storage-usage" style="margin:0;line-height:1.6">正在统计本机存储占用…</p>
@@ -1324,9 +1629,11 @@ async function clearAll() {
   try {
     await store.clearAllData();
     state.pending = null;
+    state.alerts = [];
     state.minuteSel = new Set();
     state.minuteExportSel = new Set();
-    state.draft = { content: '', tag: '会议' };
+    state.draft = { content: '', tag: '随手记' };
+    renderAlert();
     render();
     toast('已清空全部数据', 3000);
   } catch (e) {
@@ -1372,6 +1679,7 @@ function render() {
     if (n) hydrateAudio(view, n);
   }
   if (!state.sub && state.tab === 'settings') fillStorageUsage();
+  renderAlert();
 }
 
 // ---------------- 事件：点击 ----------------
@@ -1390,16 +1698,15 @@ async function handleAction(act, el) {
     case 'save-polish':
       await saveAndPolish();
       return;
-    case 'toggle-rec':
-      state.recToolsOpen = !state.recToolsOpen;
-      render();
-      return;
     case 'toggle-note-rec':
       state.noteRecOpen = !state.noteRecOpen;
       render();
       return;
-    case 'rec-start':
-      await startRecording({ type: 'page' });
+    case 'voice-start':
+      await startVoice();
+      return;
+    case 'voice-cancel':
+      await cancelVoice();
       return;
     case 'rec-stop':
       await stopRecording();
@@ -1540,6 +1847,40 @@ async function handleAction(act, el) {
       toast(ok ? '回忆记录已复制' : '复制失败，请长按文字手动复制');
       return;
     }
+    case 'remind-set': {
+      const input = document.getElementById('remind-at');
+      const d = parseLocalDatetime(input ? input.value : '');
+      if (!d) {
+        toast('请先选择提醒时间');
+        return;
+      }
+      setRemind(el.dataset.id, d);
+      return;
+    }
+    case 'remind-quick': {
+      const id = el.dataset.id;
+      let d = null;
+      if (el.dataset.min) {
+        d = new Date(Date.now() + Number(el.dataset.min) * 60000);
+        d.setSeconds(0, 0);
+      } else if (el.dataset.tod) {
+        const parts = el.dataset.tod.split(':').map(Number);
+        d = new Date();
+        d.setHours(parts[0] || 0, parts[1] || 0, 0, 0);
+        if (el.dataset.day === '1' || d.getTime() <= Date.now()) d.setDate(d.getDate() + 1);
+      }
+      if (d) setRemind(id, d);
+      return;
+    }
+    case 'remind-clear':
+      clearRemind(el.dataset.id);
+      return;
+    case 'remind-done':
+      finishRemind(el.dataset.id);
+      return;
+    case 'remind-ics':
+      exportReminderIcs(el.dataset.id);
+      return;
     case 'note-export': {
       const n = store.getNote(el.dataset.id);
       if (!n) return;
@@ -1645,6 +1986,11 @@ async function handleAction(act, el) {
     }
 
     // 设置页
+    case 'ask-notify': {
+      const perm = await ensureNotify(true);
+      if (perm === 'granted') render();
+      return;
+    }
     case 'export-backup':
       exportBackup();
       return;
@@ -1665,8 +2011,8 @@ $('#view').addEventListener('click', (e) => {
   const el = e.target.closest('[data-act]');
   if (!el) return;
   const act = el.dataset.act;
-  if (isRecBusy() && act !== 'rec-stop') {
-    toast('录音中，请先点「停止录音」');
+  if (isRecBusy() && act !== 'rec-stop' && act !== 'voice-cancel') {
+    toast('录音中，请先点「说完了，转文字」或「停止录音」');
     return;
   }
   handleAction(act, el).catch((err) => {
@@ -1809,6 +2155,31 @@ window.addEventListener('popstate', () => {
   }
 });
 
+$('#alert-bar').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-alert]');
+  if (!btn) return;
+  const id = btn.dataset.id;
+  const act = btn.dataset.alert;
+  if (act === 'open') {
+    state.alerts = state.alerts.filter((x) => x !== id);
+    renderAlert();
+    if (isRecBusy()) {
+      toast('录音中，请先结束录音');
+      return;
+    }
+    state.tab = 'notes';
+    openNote(id);
+    return;
+  }
+  if (act === 'snooze') {
+    snoozeRemind(id, 10);
+    return;
+  }
+  if (act === 'done') {
+    finishRemind(id);
+  }
+});
+
 // ---------------- 启动 ----------------
 function init() {
   state.minuteForm = { time: localDatetimeValue(new Date()), attendees: '' };
@@ -1817,6 +2188,11 @@ function init() {
       console.warn('Service Worker 注册失败（需 HTTPS 或 localhost）', err);
     });
   }
+  // 第一次触摸屏幕时解锁音频上下文，保证提醒到点时能响铃（iOS 要求先有用户手势）
+  document.addEventListener('pointerdown', () => unlockAudio(), { passive: true });
+  // 定时提醒：每 3 秒检查一次，页面切回前台也会立即检查
+  reminders.start(() => store.getNotes(), onReminderDue);
+  renderAlert();
   render();
 }
 

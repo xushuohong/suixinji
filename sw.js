@@ -1,5 +1,5 @@
 /* 个人随心记 Service Worker：只缓存本站静态资源，支持离线打开页面壳；不拦截 AI 接口等跨域请求 */
-const VERSION = 'v5';
+const VERSION = 'v6';
 const CACHE = 'sxj-' + VERSION;
 
 const ASSETS = [
@@ -10,6 +10,7 @@ const ASSETS = [
   './js/store.js',
   './js/api.js',
   './js/recorder.js',
+  './js/remind.js',
   './manifest.webmanifest',
   './icons/apple-touch-icon.png',
   './icons/icon-192.png',
@@ -76,6 +77,19 @@ self.addEventListener('fetch', (event) => {
         }
         return res;
       });
+    })
+  );
+});
+
+// 点击定时提醒的系统通知：把已打开的 App 切到前台
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {
+      for (const c of list) {
+        if ('focus' in c) return c.focus();
+      }
+      if (self.clients.openWindow) return self.clients.openWindow('./index.html');
     })
   );
 });

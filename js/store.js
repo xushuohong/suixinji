@@ -64,6 +64,9 @@ export function addNote({ content = '', tag = '随手记', recordings = [] } = {
     tag: TAGS.includes(tag) ? tag : '随手记',
     aiText: '',
     recordings,
+    remindAt: null, // 定时提醒时间（ISO 字符串）；null 表示未设置
+    remindDone: false,
+    remindFired: false,
     createdAt: now,
     updatedAt: now,
   };
