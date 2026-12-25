@@ -16,6 +16,9 @@ const { formatTime } = api;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 
+// 应用版本（与 version.json、sw.js 的 VERSION 对应；发版时一起加 1）
+const APP_VERSION = '7';
+
 // ---------------- 常量 ----------------
 const TEXT_PRESETS = [
   { id: 'deepseek', label: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
@@ -1542,7 +1545,11 @@ function renderSettings() {
     </div>
     <div class="set-title">关于</div>
     <div class="card" style="margin-top:8px">
-      <p class="muted" style="margin:0;line-height:1.75">随心记 · AI 备忘录（本地优先 PWA）<br>所有笔记、纪要、录音仅保存在这台设备的浏览器中，不上传任何服务器（AI 润色、转写时才会把对应文字/音频发给你配置的模型服务）。<br>录音前请确认现场允许录音，遵守所在场所的合规要求。</p>
+      <p class="muted" style="margin:0;line-height:1.75">随心记 · AI 备忘录（本地优先 PWA）<br>所有笔记、纪要、录音仅保存在这台设备的浏览器中，不上传任何服务器（AI 润色、转写时才会把对应文字/音频发给你配置的模型服务）。<br>录音前请确认现场允许录音，遵守所在场所的合规要求。<br>版本 v${APP_VERSION}</p>
+      <div class="row mt12">
+        <button class="btn" type="button" data-act="check-update">检查更新</button>
+      </div>
+      <p class="hint">联网时会自动使用最新版；如果刚发过新版而界面还是旧的，点一下「检查更新」即可强制刷新（不会删除笔记与设置）。</p>
     </div>`;
 }
 
@@ -1999,6 +2006,14 @@ async function handleAction(act, el) {
       if (input) input.click();
       return;
     }
+    case 'check-update': {
+      try { sessionStorage.removeItem('sxj_auto_reload'); } catch (e) { /* 忽略 */ }
+      const r = await checkRemoteVersion(true);
+      if (r === 'latest') toast('当前已是最新版本 v' + APP_VERSION, 2600);
+      else if (r === 'error') toast('检查失败，请确认网络后重试', 3000);
+      else if (r === 'busy') toast('正在检查，请稍候');
+      return;
+    }
     case 'clear-all':
       await clearAll();
       return;
@@ -2180,14 +2195,79 @@ $('#alert-bar').addEventListener('click', (e) => {
   }
 });
 
+// ---------------- 版本自愈 ----------------
+let versionBusy = false;
+let versionCheckedAt = 0;
+
+async function resetCachesAndReload() {
+  try {
+    if ('serviceWorker' in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map((r) => r.unregister().catch(() => {})));
+    }
+    if (window.caches) {
+      const keys = await caches.keys();
+      await Promise.all(keys.filter((k) => k.startsWith('sxj-')).map((k) => caches.delete(k)));
+    }
+  } catch (e) {
+    /* 忽略 */
+  }
+  location.reload();
+}
+
+// 返回：'latest' 已是最新 | 'reloaded' 已触发刷新 | 'error' 检查失败 | 'busy' 正在检查 | 'skip' 刚查过
+async function checkRemoteVersion(force) {
+  if (versionBusy) return 'busy';
+  const now = Date.now();
+  if (!force && now - versionCheckedAt < 60000) return 'skip';
+  versionCheckedAt = now;
+  versionBusy = true;
+  try {
+    const res = await fetch('./version.json?t=' + now, { cache: 'no-store' });
+    if (!res.ok) return 'error';
+    const data = await res.json();
+    const remote = String((data && data.version) || '');
+    if (!remote || remote === APP_VERSION) return 'latest';
+    // 线上已有新版本而本机仍是旧代码：清掉旧 Service Worker 与缓存后重载
+    // 防死循环：5 分钟内自动重载过一次就不再自动重载（手动点「检查更新」会重置）
+    const last = Number(sessionStorage.getItem('sxj_auto_reload') || 0);
+    if (!force && Date.now() - last < 5 * 60 * 1000) return 'skip';
+    sessionStorage.setItem('sxj_auto_reload', String(Date.now()));
+    await resetCachesAndReload();
+    return 'reloaded';
+  } catch (e) {
+    return 'error';
+  } finally {
+    versionBusy = false;
+  }
+}
+
 // ---------------- 启动 ----------------
 function init() {
   state.minuteForm = { time: localDatetimeValue(new Date()), attendees: '' };
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('./sw.js').catch((err) => {
-      console.warn('Service Worker 注册失败（需 HTTPS 或 localhost）', err);
+    let hadController = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController) {
+        hadController = true;
+        return;
+      }
+      toast('已更新到新版本，重新打开应用即可生效', 4200);
     });
+    navigator.serviceWorker
+      .register('./sw.js?v=' + APP_VERSION, { updateViaCache: 'none' })
+      .then((reg) => {
+        try { reg.update(); } catch (e) { /* 忽略 */ }
+      })
+      .catch((err) => {
+        console.warn('Service Worker 注册失败（需 HTTPS 或 localhost）', err);
+      });
   }
+  // 联网时确认线上版本；若线上已更新而本机仍跑旧缓存，自动清理并重载
+  setTimeout(() => checkRemoteVersion(), 1500);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') checkRemoteVersion();
+  });
   // 第一次触摸屏幕时解锁音频上下文，保证提醒到点时能响铃（iOS 要求先有用户手势）
   document.addEventListener('pointerdown', () => unlockAudio(), { passive: true });
   // 定时提醒：每 3 秒检查一次，页面切回前台也会立即检查
