@@ -230,12 +230,12 @@ function foldIcsLine(line) {
   return out + cur;
 }
 
-/** 生成单个 VEVENT 的行（合并导出多条提醒时复用） */
-function eventLines(note, title) {
+/** 生成单个 VEVENT 的行（合并导出多条提醒 / 待办时复用） */
+function eventLines(note, title, prefix = '提醒：') {
   const start = new Date(note && note.remindAt);
   if (isNaN(start.getTime())) throw new Error('没有有效的提醒时间');
   const end = new Date(start.getTime() + 15 * 60000);
-  const summary = '提醒：' + (title || '随心记');
+  const summary = prefix + (title || '随心记');
   const desc = [String((note.aiText || '')).trim(), String((note.content || '')).trim()]
     .filter(Boolean)
     .join('\n\n') || title || '';
@@ -289,4 +289,24 @@ export function buildRemindersIcs(notes, titleOf) {
   );
   if (!list.length) throw new Error('没有可导出的提醒');
   return calendarText(list.map((n) => eventLines(n, titleOf ? titleOf(n) : '')));
+}
+
+/**
+ * 把多条待办合并成一个 .ics（批量待办导出日历）
+ * @param {Array<{id?:string, text:string, at:string}>} items at 为 ISO 时间
+ */
+export function buildTodoIcs(items) {
+  const list = (Array.isArray(items) ? items : []).filter(
+    (it) => it && String(it.text || '').trim() && it.at && !isNaN(new Date(it.at).getTime())
+  );
+  if (!list.length) throw new Error('没有可导出的待办');
+  return calendarText(
+    list.map((it, i) =>
+      eventLines(
+        { id: 'todo-' + (it.id || i), remindAt: it.at, content: it.text, aiText: '' },
+        String(it.text || '').trim(),
+        '待办：'
+      )
+    )
+  );
 }

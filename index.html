@@ -16,7 +16,7 @@
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png">
   <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
-  <link rel="stylesheet" href="css/style.css?v=12">
+  <link rel="stylesheet" href="css/style.css?v=13">
   <script async src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-analytics@latest/lib/analytics.global.js"></script>
 </head>
 <body>
@@ -46,15 +46,33 @@
       <p id="modal-msg" class="modal-msg"></p>
       <div class="modal-actions">
         <button id="modal-cancel" class="btn" type="button">取消</button>
+        <button id="modal-alt" class="btn hidden" type="button"></button>
         <button id="modal-ok" class="btn primary" type="button">确定</button>
       </div>
     </div>
+  </div>
+
+  <div id="preview-mask" class="modal-mask hidden" role="dialog" aria-modal="true" aria-label="导出内容预览">
+    <div class="modal-card preview-card">
+      <p id="preview-title" class="preview-title">Markdown 预览</p>
+      <textarea id="preview-text" class="preview-text" rows="12" readonly></textarea>
+      <div class="row mt12">
+        <button id="preview-copy" class="btn primary" type="button">复制全文</button>
+        <button id="preview-download" class="btn" type="button">下载文件</button>
+        <button id="preview-close" class="btn" type="button">关闭</button>
+      </div>
+      <p class="hint">分享面板未能打开时的兜底：可先点「复制全文」手动粘贴，或点「下载文件」保存到本机。</p>
+    </div>
+  </div>
+
+  <div id="onboard-mask" class="modal-mask hidden" role="dialog" aria-modal="true" aria-label="新手引导">
+    <div id="onboard-card" class="modal-card onboard-card"></div>
   </div>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
   <div id="undo-bar" class="undo-bar hidden" role="status" aria-live="polite"></div>
 
-  <script type="module" src="js/app.js?v=12"></script>
+  <script type="module" src="js/app.js?v=13"></script>
 </body>
 </html>

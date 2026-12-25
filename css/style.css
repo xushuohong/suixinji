@@ -1076,3 +1076,495 @@ select:focus {
 #ai-edit {
   min-height: 120px;
 }
+
+/* ---------- v13：搜索高亮 / 提醒方式 / 待办批量 / 模板 / 预览 / 引导 / 深色模式 ---------- */
+.search-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.search-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.search-row select {
+  flex: 0 0 auto;
+  width: auto;
+  max-width: 44%;
+  min-height: 44px;
+  padding: 8px 10px;
+  font-size: 14px;
+}
+
+mark {
+  padding: 0 2px;
+  border-radius: 3px;
+  background: #ffe58f;
+  color: #111111;
+}
+
+.note-match {
+  margin-top: 4px;
+  color: #666666;
+  font-size: 13px;
+  line-height: 1.55;
+  word-break: break-word;
+}
+
+.note-match-label {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: #f2f2f2;
+  color: #666666;
+  font-size: 11px;
+  vertical-align: 1px;
+}
+
+.badge.rec {
+  background: #f2f2f2;
+  color: #333333;
+}
+
+.badge.star {
+  background: #fff4c2;
+  color: #8a5a00;
+}
+
+.remind-modes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin: 0 0 10px;
+}
+
+.remind-mode {
+  padding: 8px 10px;
+  border: 1px solid #ececec;
+  border-radius: 9px;
+  background: #fafafa;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.remind-mode strong {
+  display: block;
+  margin-bottom: 2px;
+  color: #111111;
+  font-size: 13px;
+}
+
+.remind-mode span {
+  color: #666666;
+}
+
+.todo-cand-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.todo-cand-head input[type="checkbox"] {
+  flex: 0 0 auto;
+  width: 19px;
+  height: 19px;
+  margin: 2px 0 0;
+  accent-color: #111111;
+}
+
+.todo-batch-row {
+  padding-top: 8px;
+  border-top: 1px solid #f2f2f2;
+}
+
+.tpl-box {
+  padding: 10px;
+  border: 1px solid #ececec;
+  border-radius: 10px;
+  background: #fafafa;
+}
+
+.chip.chip-add {
+  border-style: dashed;
+  color: #666666;
+}
+
+.chip.tag-manage {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: default;
+}
+
+.tag-del {
+  border: 0;
+  background: none;
+  color: #c62828;
+  font-size: 16px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+}
+
+.preview-card {
+  max-width: 460px;
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.preview-title {
+  margin: 0 0 10px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.preview-text {
+  flex: 1 1 auto;
+  min-height: 220px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre;
+  resize: vertical;
+}
+
+.onboard-card {
+  max-width: 420px;
+}
+
+.onboard-step {
+  color: #888888;
+  font-size: 12px;
+  letter-spacing: 0.02em;
+}
+
+.onboard-title {
+  margin: 4px 0 10px;
+  font-size: 19px;
+  line-height: 1.35;
+}
+
+.onboard-list {
+  margin: 8px 0 0;
+  padding-left: 20px;
+  color: #444444;
+  font-size: 14px;
+  line-height: 1.75;
+}
+
+.md-body {
+  padding: 4px 2px;
+  font-size: 15px;
+  line-height: 1.75;
+  word-break: break-word;
+}
+
+.md-body h2,
+.md-body h3,
+.md-body h4 {
+  margin: 14px 0 6px;
+  line-height: 1.4;
+}
+
+.md-body h2 { font-size: 18px; }
+.md-body h3 { font-size: 16px; }
+.md-body h4 { font-size: 15px; }
+
+.md-body p {
+  margin: 6px 0;
+}
+
+.md-body ul,
+.md-body ol {
+  margin: 6px 0;
+  padding-left: 22px;
+}
+
+.md-body code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: #f2f2f2;
+  font-size: 13px;
+}
+
+.md-body hr {
+  margin: 12px 0;
+  border: 0;
+  border-top: 1px solid #ececec;
+}
+
+.rec-item.rec-missing {
+  border-left: 3px solid #c62828;
+  padding-left: 10px;
+}
+
+/* ---------- 深色模式（设置 → 外观：跟随系统 / 浅色 / 深色） ---------- */
+html[data-theme="dark"] {
+  background: #121212;
+}
+
+html[data-theme="dark"] body {
+  background: #121212;
+  color: #f2f2f2;
+}
+
+html[data-theme="dark"] .topbar-wrap,
+html[data-theme="dark"] .tabbar {
+  background: #1c1c1e;
+  border-color: #333333;
+}
+
+html[data-theme="dark"] .top-back {
+  color: #f2f2f2;
+}
+
+html[data-theme="dark"] .tabbar button {
+  color: #8e8e93;
+}
+
+html[data-theme="dark"] .tabbar button.active {
+  color: #f2f2f2;
+}
+
+html[data-theme="dark"] .tabbar button.active::before {
+  background: #f2f2f2;
+}
+
+html[data-theme="dark"] .card,
+html[data-theme="dark"] .note-item,
+html[data-theme="dark"] .modal-card,
+html[data-theme="dark"] .alert-card {
+  background: #1c1c1e;
+  border-color: #333333;
+}
+
+html[data-theme="dark"] .note-item:active {
+  background: #2a2a2c;
+}
+
+html[data-theme="dark"] .btn {
+  background: #1c1c1e;
+  border-color: #4a4a4c;
+  color: #f2f2f2;
+}
+
+html[data-theme="dark"] .btn:active {
+  background: #2a2a2c;
+}
+
+html[data-theme="dark"] .btn.primary {
+  background: #f2f2f2;
+  border-color: #f2f2f2;
+  color: #111111;
+}
+
+html[data-theme="dark"] .btn.primary:active {
+  background: #d0d0d2;
+}
+
+html[data-theme="dark"] .btn.danger {
+  color: #ff8a80;
+  border-color: #6b2a2a;
+}
+
+html[data-theme="dark"] .btn.link {
+  color: #f2f2f2;
+}
+
+html[data-theme="dark"] .btn.link.danger {
+  color: #ff8a80;
+}
+
+html[data-theme="dark"] textarea,
+html[data-theme="dark"] input[type="text"],
+html[data-theme="dark"] input[type="password"],
+html[data-theme="dark"] input[type="search"],
+html[data-theme="dark"] input[type="datetime-local"],
+html[data-theme="dark"] input[type="file"],
+html[data-theme="dark"] select {
+  background: #1c1c1e;
+  border-color: #444444;
+  color: #f2f2f2;
+}
+
+html[data-theme="dark"] textarea:focus,
+html[data-theme="dark"] input:focus,
+html[data-theme="dark"] select:focus {
+  border-color: #f2f2f2;
+}
+
+html[data-theme="dark"] .chip {
+  background: #1c1c1e;
+  border-color: #444444;
+  color: #d0d0d2;
+}
+
+html[data-theme="dark"] .chip.active {
+  background: #f2f2f2;
+  border-color: #f2f2f2;
+  color: #111111;
+}
+
+html[data-theme="dark"] .muted,
+html[data-theme="dark"] .hint,
+html[data-theme="dark"] .field-label,
+html[data-theme="dark"] .note-time,
+html[data-theme="dark"] .section-title,
+html[data-theme="dark"] .set-title,
+html[data-theme="dark"] .minutes-sub,
+html[data-theme="dark"] .todo-cand-when,
+html[data-theme="dark"] .note-match,
+html[data-theme="dark"] .onboard-step,
+html[data-theme="dark"] .empty,
+html[data-theme="dark"] .remind-mode span {
+  color: #a0a0a5;
+}
+
+html[data-theme="dark"] .pill,
+html[data-theme="dark"] .badge {
+  background: #2a2a2c;
+  color: #e0e0e2;
+}
+
+html[data-theme="dark"] .badge.ai {
+  background: #1f3a2a;
+  color: #9fe3b8;
+}
+
+html[data-theme="dark"] .badge.rec {
+  background: #2a2a2c;
+  color: #d0d0d2;
+}
+
+html[data-theme="dark"] .badge.star {
+  background: #3a3212;
+  color: #ffe58f;
+}
+
+html[data-theme="dark"] .badge.remind {
+  background: #3a2e12;
+  color: #f0d48a;
+}
+
+html[data-theme="dark"] .badge.remind.due {
+  background: #4a1c1c;
+  color: #ff9a9a;
+}
+
+html[data-theme="dark"] .warn,
+html[data-theme="dark"] .remind-mode {
+  background: #2c2412;
+  border-color: #5a4a22;
+  color: #f0d48a;
+}
+
+html[data-theme="dark"] .remind-mode strong {
+  color: #f0d48a;
+}
+
+html[data-theme="dark"] .error {
+  background: #3a1c1c;
+  border-color: #6b2a2a;
+  color: #ff9a9a;
+}
+
+html[data-theme="dark"] .ok-text {
+  color: #9fe3b8;
+}
+
+html[data-theme="dark"] .block-body.ai {
+  background: #1b2620;
+}
+
+html[data-theme="dark"] .remind-strip,
+html[data-theme="dark"] .remind-row {
+  border-color: #333333;
+}
+
+html[data-theme="dark"] .remind-row.due .when {
+  color: #ff8a80;
+}
+
+html[data-theme="dark"] .rec-panel {
+  border-color: #f2f2f2;
+}
+
+html[data-theme="dark"] .rec-item,
+html[data-theme="dark"] .picker,
+html[data-theme="dark"] .pick-row,
+html[data-theme="dark"] .minutes-item,
+html[data-theme="dark"] .min-block,
+html[data-theme="dark"] .todo-cand,
+html[data-theme="dark"] .todo-batch-row {
+  border-color: #333333;
+}
+
+html[data-theme="dark"] .todo-cand-text {
+  color: #f2f2f2;
+}
+
+html[data-theme="dark"] .tpl-box,
+html[data-theme="dark"] .remind-mode {
+  background: #242426;
+  border-color: #333333;
+}
+
+html[data-theme="dark"] .backup-hint {
+  background: #1c1c1e;
+  border-color: #f2f2f2;
+}
+
+html[data-theme="dark"] .backup-hint-text {
+  color: #f2f2f2;
+}
+
+html[data-theme="dark"] .toast,
+html[data-theme="dark"] .undo-bar {
+  background: #333336;
+  color: #f2f2f2;
+}
+
+html[data-theme="dark"] .modal-msg,
+html[data-theme="dark"] .preview-title,
+html[data-theme="dark"] .onboard-title {
+  color: #f2f2f2;
+}
+
+html[data-theme="dark"] .onboard-list {
+  color: #d0d0d2;
+}
+
+html[data-theme="dark"] mark {
+  background: #6b5a1a;
+  color: #ffe58f;
+}
+
+html[data-theme="dark"] .note-match-label {
+  background: #2a2a2c;
+  color: #a0a0a5;
+}
+
+html[data-theme="dark"] .md-body code {
+  background: #2a2a2c;
+}
+
+html[data-theme="dark"] .md-body hr {
+  border-color: #333333;
+}
+
+html[data-theme="dark"] .alert-body {
+  color: #d0d0d2;
+}
+
+html[data-theme="dark"] .chip.chip-add {
+  color: #a0a0a5;
+}
+
+html[data-theme="dark"] .rec-dot {
+  background: #ff6b6b;
+}

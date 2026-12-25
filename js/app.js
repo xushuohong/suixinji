@@ -13,6 +13,7 @@ import {
   systemNotify,
   buildReminderIcs,
   buildRemindersIcs,
+  buildTodoIcs,
 } from './remind.js';
 
 const { formatTime } = api;
@@ -20,7 +21,14 @@ const { formatTime } = api;
 const $ = (sel, root = document) => root.querySelector(sel);
 
 // 应用版本（与 version.json、sw.js 的 VERSION 对应；发版时一起加 1）
-const APP_VERSION = '12';
+const APP_VERSION = '13';
+
+// 所有录音入口统一的 iOS 限制提示（长录音建议用系统语音备忘录）
+const REC_IOS_TIP =
+  'iOS 锁屏、切后台或来电会中断网页录音；长时间录音建议先用系统「语音备忘录」录好，再回来点「导入音频文件转文字」。';
+
+// 删除后的撤销窗口（刷新后短时间内仍可撤销）
+const UNDO_MS = 15000;
 
 // ---------------- 常量 ----------------
 const TEXT_PRESETS = [
@@ -44,9 +52,9 @@ const reminders = new Reminders();
 
 const state = {
   tab: 'record',
-  sub: null, // { type: 'note'|'minute', id }
+  sub: null, // { type: 'note'|'minute'|'privacy', id }
   draft: store.getDraft(),
-  noteFilter: { q: '', tag: '全部' },
+  noteFilter: { q: '', tag: '全部', scope: 'all', starredOnly: false },
   // 录音 / 语音输入
   recActive: false,
   recStarting: false,
@@ -55,6 +63,7 @@ const state = {
   noteRecOpen: false, // 笔记详情里「录音与转写」可选区是否展开
   recTimer: null,
   pending: null, // 刚上传的音频卡片 { noteId, recId }
+  missingAudio: {}, // noteId -> 丢失的录音 id 列表
   // 定时提醒
   alerts: [], // 正在等用户处理的到期提醒（noteId 列表，最多显示第一条）
   // 异步任务
@@ -66,12 +75,23 @@ const state = {
   // AI 润色：当前风格（default/short/formal/oral）与正在手动编辑的润色稿
   polishStyle: 'default',
   aiEdit: null, // { noteId, text }
+  // 自定义标签输入
+  newTagOpen: false,
+  // 待办批量勾选（存候选下标）
+  todoSel: new Set(),
+  // Markdown 预览：{ type:'note'|'minute', id } | null
+  mdPreview: null,
   // 会议
-  minuteForm: { time: '', attendees: '' },
+  minuteForm: { time: '', attendees: '', topics: '' },
   minuteSel: new Set(),
   minuteExportSel: new Set(),
   editingMinute: false,
   minuteEdit: null,
+  // 导出预览兜底
+  preview: null,
+  // 首次引导步骤
+  onboardStep: 0,
+  onboardKey: '',
   // 其它
   audioUrls: [],
 };
@@ -123,6 +143,11 @@ function fmtClock(iso) {
 function stamp(d = new Date()) {
   // 精确到秒，避免同一分钟内多次导出时文件名相同互相覆盖
   return `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
+}
+
+/** 文件名里显式带日期：YYYY-MM-DD */
+function dateTag(d = new Date()) {
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 }
 
 function localDatetimeValue(d = new Date()) {
@@ -177,6 +202,116 @@ function splitLines(v) {
   return String(v || '').split('\n').map((s) => s.trim()).filter(Boolean);
 }
 
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** 把命中的关键词包成 <mark>（先转义再高亮，避免 XSS） */
+function highlightText(text, terms) {
+  const s = String(text === null || text === undefined ? '' : text);
+  const list = (terms || []).filter(Boolean);
+  if (!list.length) return esc(s);
+  let re;
+  try {
+    re = new RegExp('(' + list.map(escapeRegExp).join('|') + ')', 'gi');
+  } catch (e) {
+    return esc(s);
+  }
+  return s
+    .split(re)
+    .map((part, i) => (i % 2 === 1 ? `<mark>${esc(part)}</mark>` : esc(part)))
+    .join('');
+}
+
+/** 找到搜索命中的字段并截一段上下文（用于列表里展示命中位置） */
+function matchSnippet(n, terms, max = 56) {
+  if (!terms || !terms.length) return null;
+  const lowerTerms = terms.map((t) => t.toLowerCase());
+  const fields = [
+    ['原文', n.content || ''],
+    ['润色稿', n.aiText || ''],
+    ['回忆记录', n.memoryText || ''],
+    ...(n.recordings || []).map((r, i) => [`转写 ${i + 1}`, (r && r.transcript) || '']),
+  ];
+  for (const [label, raw] of fields) {
+    const s = String(raw || '');
+    if (!s) continue;
+    const low = s.toLowerCase();
+    let idx = -1;
+    for (const t of lowerTerms) {
+      const p = low.indexOf(t);
+      if (p !== -1 && (idx === -1 || p < idx)) idx = p;
+    }
+    if (idx === -1) continue;
+    const start = Math.max(0, idx - 16);
+    const end = Math.min(s.length, idx + max);
+    const text = (start > 0 ? '…' : '') + s.slice(start, end) + (end < s.length ? '…' : '');
+    return { label, text };
+  }
+  return null;
+}
+
+/** 极简 Markdown 渲染（仅用于笔记/纪要预览，全部先转义，安全） */
+function renderMarkdown(md) {
+  const lines = String(md || '').replace(/\r\n/g, '\n').split('\n');
+  const inline = (s) =>
+    esc(s)
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/`([^`]+)`/g, '<code>$1</code>');
+  let html = '';
+  let list = '';
+  const closeList = () => {
+    if (list) {
+      html += `</${list}>`;
+      list = '';
+    }
+  };
+  for (const raw of lines) {
+    const line = raw.trimEnd();
+    const trimmed = line.trim();
+    if (!trimmed) {
+      closeList();
+      continue;
+    }
+    const h = trimmed.match(/^(#{1,3})\s+(.*)$/);
+    if (h) {
+      closeList();
+      const lv = h[1].length;
+      html += `<h${lv + 1}>${inline(h[2])}</h${lv + 1}>`;
+      continue;
+    }
+    if (/^---+$/.test(trimmed)) {
+      closeList();
+      html += '<hr>';
+      continue;
+    }
+    const ul = trimmed.match(/^[-*]\s+(.*)$/);
+    if (ul) {
+      if (list !== 'ul') {
+        closeList();
+        html += '<ul>';
+        list = 'ul';
+      }
+      html += `<li>${inline(ul[1].replace(/^\[[ xX]\]\s*/, ''))}</li>`;
+      continue;
+    }
+    const ol = trimmed.match(/^\d+[.、]\s+(.*)$/);
+    if (ol) {
+      if (list !== 'ol') {
+        closeList();
+        html += '<ol>';
+        list = 'ol';
+      }
+      html += `<li>${inline(ol[1])}</li>`;
+      continue;
+    }
+    closeList();
+    html += `<p>${inline(trimmed)}</p>`;
+  }
+  closeList();
+  return html || '<p class="muted">（无内容）</p>';
+}
+
 // ---------------- Toast / 确认框 ----------------
 let toastTimer = null;
 function toast(msg, ms = 2600) {
@@ -188,10 +323,10 @@ function toast(msg, ms = 2600) {
   toastTimer = setTimeout(() => el.classList.add('hidden'), ms);
 }
 
-// ---------------- 可撤销删除（底部条：删除后 8 秒内可点「撤销」） ----------------
+// ---------------- 可撤销删除（底部条：删除后 15 秒内可点「撤销」，刷新后短时间内仍有效） ----------------
 let undoEntry = null; // { timer, onUndo, onCommit }
 
-/** 收起撤销条；commit=true 时执行删除收尾（如清理录音文件） */
+/** 收起撤销条；commit=true 时执行删除收尾（如清理录音文件）；同时清掉持久化的撤销记录 */
 function hideUndoBar(commit) {
   const bar = $('#undo-bar');
   if (bar) {
@@ -200,6 +335,7 @@ function hideUndoBar(commit) {
   }
   const cur = undoEntry;
   undoEntry = null;
+  store.clearUndo();
   if (cur) {
     clearTimeout(cur.timer);
     if (commit && cur.onCommit) {
@@ -217,9 +353,9 @@ function hideUndoBar(commit) {
  * @param {string} text 提示文案
  * @param {Function} onUndo 点「撤销」时执行
  * @param {Function} [onCommit] 撤销窗口结束后执行（用于真正删除录音等）
- * @param {number} [ms] 撤销窗口，默认 8 秒
+ * @param {number} [ms] 撤销窗口，默认 15 秒
  */
-function showUndoBar(text, onUndo, onCommit, ms = 8000) {
+function showUndoBar(text, onUndo, onCommit, ms = UNDO_MS) {
   const bar = $('#undo-bar');
   if (!bar) return;
   if (undoEntry) hideUndoBar(true); // 上一条的撤销窗口立即结束
@@ -230,7 +366,7 @@ function showUndoBar(text, onUndo, onCommit, ms = 8000) {
   const cur = { onUndo, onCommit: onCommit || null, timer: null };
   cur.timer = setTimeout(() => {
     if (undoEntry === cur) hideUndoBar(true);
-  }, ms);
+  }, Math.max(500, ms));
   undoEntry = cur;
   const btn = bar.querySelector('.undo-btn');
   if (btn) {
@@ -250,28 +386,94 @@ function showUndoBar(text, onUndo, onCommit, ms = 8000) {
   }
 }
 
-function confirmDialog(message, okText = '确定') {
+/** 把一条删除操作写入 localStorage，刷新/重新打开后短时间内仍能撤销 */
+function persistUndo(kind, item, index, label) {
+  const expiresAt = Date.now() + UNDO_MS;
+  store.saveUndo({ kind, item, index, label, expiresAt });
+  return expiresAt;
+}
+
+/** 启动时恢复尚未过期的撤销记录；已过期的执行删除收尾并清理 */
+function restorePersistedUndo() {
+  const u = store.getUndo();
+  if (!u || !u.kind || !u.item) return;
+  if (!u.expiresAt || u.expiresAt <= Date.now()) {
+    if (u.kind === 'note') store.purgeNoteAudio(u.item);
+    store.clearUndo();
+    return;
+  }
+  const remain = u.expiresAt - Date.now();
+  if (u.kind === 'note') {
+    showUndoBar(
+      '笔记已删除 · 刷新后短时间内可撤销（关闭页面后失效）',
+      () => {
+        store.restoreNote(u.item, u.index);
+        render();
+        toast('已恢复这条笔记', 2400);
+      },
+      () => store.purgeNoteAudio(u.item),
+      remain
+    );
+  } else if (u.kind === 'minute') {
+    showUndoBar(
+      '纪要已删除 · 刷新后短时间内可撤销（关闭页面后失效）',
+      () => {
+        store.restoreMinute(u.item, u.index);
+        render();
+        toast('已恢复这条纪要', 2400);
+      },
+      null,
+      remain
+    );
+  }
+}
+
+/** 通用弹窗：返回 'ok' | 'alt' | false */
+function openModal(message, okText = '确定', opts = {}) {
   return new Promise((resolve) => {
     const mask = $('#modal');
     const msg = $('#modal-msg');
     const ok = $('#modal-ok');
     const cancel = $('#modal-cancel');
+    const alt = $('#modal-alt');
     msg.textContent = message;
     ok.textContent = okText;
+    cancel.textContent = opts.cancelText || '取消';
+    if (opts.altText) {
+      alt.textContent = opts.altText;
+      alt.classList.remove('hidden');
+    } else {
+      alt.textContent = '';
+      alt.classList.add('hidden');
+    }
     mask.classList.remove('hidden');
     const done = (val) => {
       mask.classList.add('hidden');
       ok.onclick = null;
       cancel.onclick = null;
+      alt.onclick = null;
       mask.onclick = null;
       resolve(val);
     };
-    ok.onclick = () => done(true);
+    ok.onclick = () => done('ok');
     cancel.onclick = () => done(false);
+    alt.onclick = () => done('alt');
     mask.onclick = (e) => {
       if (e.target === mask) done(false);
     };
   });
+}
+
+function confirmDialog(message, okText = '确定') {
+  return openModal(message, okText).then((v) => v === 'ok');
+}
+
+/** 导入备份时的三选一弹窗：覆盖导入 / 追加导入 / 取消 */
+async function chooseImportMode(message) {
+  const v = await openModal(message, '覆盖导入', { altText: '追加导入' });
+  if (v === 'ok') return 'overwrite';
+  if (v === 'alt') return 'append';
+  return null;
 }
 
 // ---------------- 导出 / 复制 ----------------
@@ -345,7 +547,8 @@ function canShareFile(file) {
 
 /**
  * 导出文件：优先调系统分享面板；不支持、分享失败或用户取消时分别给出明确结果
- * @returns {Promise<'shared'|'downloaded'|'cancelled'|'failed'>}
+ * share-failed 表示分享面板唤起失败（已尽力回退下载），文本导出可再打开预览兜底
+ * @returns {Promise<'shared'|'downloaded'|'cancelled'|'share-failed'|'failed'>}
  */
 async function saveFile(filename, blob, title = '') {
   let file = null;
@@ -354,16 +557,20 @@ async function saveFile(filename, blob, title = '') {
   } catch (e) {
     file = null;
   }
+  let shareFailed = false;
   if (file && canShareFile(file)) {
     try {
       await navigator.share({ files: [file], title });
       return 'shared';
     } catch (e) {
       if (e && e.name === 'AbortError') return 'cancelled';
-      /* 其它错误（不支持、非用户手势等）回退为下载 */
+      /* 其它错误（不支持、非用户手势等）：回退下载，同时标记分享唤起失败 */
+      shareFailed = true;
     }
   }
-  return downloadBlob(filename, blob) ? 'downloaded' : 'failed';
+  const downloaded = downloadBlob(filename, blob);
+  if (shareFailed) return downloaded ? 'share-failed' : 'failed';
+  return downloaded ? 'downloaded' : 'failed';
 }
 
 async function saveTextFile(filename, text, mime = 'text/markdown;charset=utf-8') {
@@ -377,8 +584,27 @@ async function saveTextFile(filename, text, mime = 'text/markdown;charset=utf-8'
 function saveResultTip(result, what) {
   if (result === 'shared') return what + ' 已打开分享面板：可存到「文件」、发到微信收藏或 AirDrop';
   if (result === 'downloaded') return what + ' 已下载；若未自动保存，可到「文件 → 下载」查看';
+  if (result === 'share-failed') return '分享面板未能打开，已回退下载；也可在预览里手动复制';
   if (result === 'cancelled') return '已取消导出';
   return '导出失败，请重试';
+}
+
+/** 分享面板唤起失败 / 下载也失败时的兜底：显示 Markdown 等文本预览，可手动复制或下载 */
+function showTextPreview(title, filename, text) {
+  state.preview = { filename, text };
+  const mask = $('#preview-mask');
+  const t = $('#preview-title');
+  const ta = $('#preview-text');
+  if (!mask || !ta) return;
+  if (t) t.textContent = title || '导出内容预览';
+  ta.value = String(text || '');
+  mask.classList.remove('hidden');
+}
+
+function hideTextPreview() {
+  state.preview = null;
+  const mask = $('#preview-mask');
+  if (mask) mask.classList.add('hidden');
 }
 
 function noteToMarkdown(note) {
@@ -471,7 +697,7 @@ function recPanelHtml(kind = 'note') {
       <div class="rec-timer" id="rec-timer">${esc(fmtDur(recorder.elapsed()))}</div>
       <span class="muted"><span class="rec-dot"></span>正在听你说话</span>
     </div>
-    <p class="warn mt12">说完点下方「说完了，转文字」，会自动转成文字、保存并润色。请保持本页在前台；锁屏、切后台或来电可能中断录音。</p>
+    <p class="warn mt12">说完点下方「说完了，转文字」，会自动转成文字、保存并润色。请保持本页在前台；${esc(REC_IOS_TIP)}</p>
     <div class="row mt12">
       <button class="btn primary grow" type="button" data-act="rec-stop">说完了，转文字</button>
       <button class="btn" type="button" data-act="voice-cancel">取消</button>
@@ -483,7 +709,7 @@ function recPanelHtml(kind = 'note') {
       <div class="rec-timer" id="rec-timer">${esc(fmtDur(recorder.elapsed()))}</div>
       <span class="muted"><span class="rec-dot"></span>录音中</span>
     </div>
-    <p class="warn mt12">录音中请保持本页面在前台、屏幕常亮：iPhone 锁屏、切后台或来电会中断录音（已录部分会自动保存）。要锁屏录整段对话，请改用系统「语音备忘录」录完再回来导入。</p>
+    <p class="warn mt12">录音中请保持本页面在前台、屏幕常亮。${esc(REC_IOS_TIP)}</p>
     <button class="btn primary block mt12" type="button" data-act="rec-stop">停止录音</button>
   </div>`;
 }
@@ -507,6 +733,10 @@ async function startVoice() {
   if (isRecBusy()) return;
   if (state.busy) {
     toast('正在处理中，请稍候');
+    return;
+  }
+  if (!(await confirmAiCall())) {
+    toast('已取消调用 AI');
     return;
   }
   delete state.errors.voice;
@@ -662,6 +892,20 @@ async function stopRecording(autoResult) {
   }
 }
 
+// ---------------- AI 调用前确认（设置里开启后生效） ----------------
+/** 开启「调用 AI 前确认」时，每次真正请求模型前先弹窗确认；默认关闭直接放行 */
+async function confirmAiCall() {
+  const s = store.getSettings();
+  if (!s.privacy || !s.privacy.confirmKey) return true;
+  const key = String(s.text.apiKey || s.asr.apiKey || '').trim();
+  if (!key) return true; // 没填 Key 时让后续逻辑给出“请先填写”的提示
+  const tail = key.length >= 4 ? '（尾号 ' + key.slice(-4) + '）' : '';
+  return confirmDialog(
+    `即将使用本机已保存的 API Key${tail} 调用 AI 接口。\n\n对应文字或音频会发送到你配置的模型服务，确定继续吗？`,
+    '继续调用'
+  );
+}
+
 // ---------------- AI 补齐润色 ----------------
 async function runPolish(noteId, opts = {}) {
   if (state.busy) {
@@ -673,6 +917,10 @@ async function runPolish(noteId, opts = {}) {
   if (!note.content.trim()) {
     state.errors.polish = '原始草稿为空，无法润色';
     render();
+    return;
+  }
+  if (!opts.skipConfirm && !(await confirmAiCall())) {
+    toast('已取消调用 AI');
     return;
   }
   const style = opts.style || state.polishStyle || 'default';
@@ -714,6 +962,10 @@ async function runMemory(noteId) {
   if (!hasMaterial) {
     state.errors.memory = '这条笔记既没有文字，也没有录音转写，无法整理';
     render();
+    return;
+  }
+  if (!(await confirmAiCall())) {
+    toast('已取消调用 AI');
     return;
   }
   delete state.errors.memory;
@@ -764,6 +1016,10 @@ async function runExtractTodos(noteId) {
     render();
     return;
   }
+  if (!(await confirmAiCall())) {
+    toast('已取消调用 AI');
+    return;
+  }
   delete state.errors.todos;
   state.busy = 'todos:' + noteId;
   render();
@@ -772,6 +1028,7 @@ async function runExtractTodos(noteId) {
     const fresh = store.getNote(noteId);
     if (!fresh) throw new Error('笔记已被删除');
     store.updateNote(noteId, { todoCandidates: list });
+    state.todoSel = new Set();
     state.busy = null;
     render();
     toast(list.length ? `识别到 ${list.length} 条待办，点「设为提醒」逐条确认` : '这段内容里没有识别到明确的待办', 3200);
@@ -783,7 +1040,7 @@ async function runExtractTodos(noteId) {
 }
 
 // ---------------- 语音转写 ----------------
-async function runTranscribe(noteId, recId) {
+async function runTranscribe(noteId, recId, skipConfirm) {
   if (state.busy) {
     toast('正在处理中，请稍候');
     return;
@@ -792,6 +1049,10 @@ async function runTranscribe(noteId, recId) {
   if (!note) return;
   const rec = (note.recordings || []).find((r) => r.id === recId);
   if (!rec) return;
+  if (!skipConfirm && !(await confirmAiCall())) {
+    toast('已取消调用 AI');
+    return;
+  }
   const key = 'asr:' + recId;
   delete state.errors[key];
   state.busy = key;
@@ -832,6 +1093,10 @@ async function handleAudioUpload(file) {
     toast('文件超过 200MB，请换一个小一点的音频文件');
     return;
   }
+  if (!(await confirmAiCall())) {
+    toast('已取消调用 AI');
+    return;
+  }
   try {
     const audioId = store.uid('a');
     const mime = file.type || 'audio/mp4';
@@ -852,30 +1117,49 @@ async function handleAudioUpload(file) {
     state.pending = { noteId: note.id, recId: audioId };
     delete state.errors['asr:' + audioId];
     render();
-    await runTranscribe(note.id, audioId);
+    await runTranscribe(note.id, audioId, true);
   } catch (e) {
     toast('上传音频失败：' + (e.message || e), 4000);
   }
 }
 
 // ---------------- 笔记列表 ----------------
+const SEARCH_SCOPES = [
+  { id: 'all', label: '全部范围' },
+  { id: 'content', label: '只看原文' },
+  { id: 'ai', label: '只看润色稿' },
+  { id: 'transcript', label: '只看录音转写' },
+  { id: 'memory', label: '只看回忆记录' },
+];
+
+/** 按搜索范围拼出待匹配文本 */
+function noteHay(n, scope) {
+  if (scope === 'content') return String(n.content || '');
+  if (scope === 'ai') return String(n.aiText || '');
+  if (scope === 'memory') return String(n.memoryText || '');
+  if (scope === 'transcript') return (n.recordings || []).map((r) => (r && r.transcript) || '').join('\n');
+  return [n.content || '', n.aiText || '', n.memoryText || '', ...(n.recordings || []).map((r) => (r && r.transcript) || '')].join('\n');
+}
+
 function filteredNotes() {
-  // 支持空格分隔的多关键词：每个词都要命中（原文 / 润色稿 / 回忆记录 / 录音转写里任一处）
+  // 支持空格分隔的多关键词：每个词都要命中（按所选搜索范围）
   const terms = state.noteFilter.q.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const tag = state.noteFilter.tag;
+  const scope = state.noteFilter.scope || 'all';
+  const starredOnly = !!state.noteFilter.starredOnly;
   return sortDesc(store.getNotes())
     .filter((n) => tag === '全部' || n.tag === tag)
+    .filter((n) => !starredOnly || !!n.starred)
     .filter((n) => {
       if (!terms.length) return true;
-      const hay = [n.content || '', n.aiText || '', n.memoryText || '', ...(n.recordings || []).map((r) => r.transcript || '')]
-        .join('\n')
-        .toLowerCase();
+      const hay = noteHay(n, scope).toLowerCase();
       return terms.every((t) => hay.includes(t));
     });
 }
 
 function notesListHtml() {
   const list = filteredNotes();
+  const terms = state.noteFilter.q.trim().split(/\s+/).filter(Boolean);
   if (!list.length) {
     const hasAny = store.getNotes().length > 0;
     return `<div class="empty">${hasAny ? '没有匹配的笔记' : '还没有笔记<br>打开「记录」写下第一条吧'}</div>`;
@@ -886,14 +1170,22 @@ function notesListHtml() {
       const hasTranscript = recs.some((r) => r.transcript);
       const hasText = !!String(n.content || '').trim();
       const preview = hasText ? n.content : recs.length ? '（录音笔记，暂无文字）' : '（空白笔记）';
+      const previewHtml = terms.length ? highlightText(preview, terms) : esc(preview);
       const badges = [];
+      if (n.starred) badges.push('<span class="badge star">★ 星标</span>');
       if (n.remindAt && !n.remindDone) {
         const due = isRemindDue(n);
         badges.push(`<span class="badge remind${due ? ' due' : ''}">提醒 ${esc(fmtRemind(n.remindAt))}</span>`);
       }
       if (n.aiText) badges.push('<span class="badge ai">已润色</span>');
-      if (recs.length) badges.push(`<span class="badge">录音 ${recs.length}</span>`);
+      if (recs.length) badges.push(`<span class="badge rec">带录音 ${recs.length}</span>`);
       if (hasTranscript) badges.push('<span class="badge">转写</span>');
+      // 搜索命中不在原文里时，额外展示命中片段（如润色稿/转写里的上下文）
+      const snip = terms.length ? matchSnippet(n, terms) : null;
+      const snipHtml =
+        snip && (snip.label !== '原文' || !hasText)
+          ? `<div class="note-match"><span class="note-match-label">${esc(snip.label)}</span>${highlightText(snip.text, terms)}</div>`
+          : '';
       // 列表里直接给最快的动作：没润色的点一下「AI 润色」，已润色的点一下「复制润色稿」
       const quick = hasText
         ? n.aiText
@@ -902,7 +1194,8 @@ function notesListHtml() {
         : '';
       return `<div class="note-item" data-act="open-note" data-id="${escAttr(n.id)}">
         <div class="note-top"><span class="pill">${esc(n.tag || '笔记')}</span><span class="note-time">${esc(fmtClock(n.createdAt))}</span></div>
-        <div class="note-preview${hasText ? '' : ' placeholder'}">${esc(preview)}</div>
+        <div class="note-preview${hasText ? '' : ' placeholder'}">${previewHtml}</div>
+        ${snipHtml}
         ${badges.length || quick ? `<div class="note-foot"><div class="note-meta">${badges.join('')}</div>${quick}</div>` : ''}
       </div>`;
     })
@@ -920,7 +1213,7 @@ function backupHintText(lastBackupAt, noteCount, now = Date.now()) {
   if (!isFinite(t) || t > now) return '';
   const days = Math.floor((now - t) / 86400000);
   if (days < BACKUP_INTERVAL_DAYS) return '';
-  return `距上次备份 ${days} 天：建议现在导出一份 JSON 备份`;
+  return `距上次备份 ${days} 天：建议现在导出备份（文字或含录音完整备份）`;
 }
 
 /** 设置页「上次导出备份」说明文字（纯函数） */
@@ -943,11 +1236,22 @@ function backupHintHtml() {
 function renderNotes() {
   const q = state.noteFilter.q;
   const tag = state.noteFilter.tag;
-  const chips = ['全部', ...store.TAGS]
-    .map((t) => `<button type="button" class="chip${tag === t ? ' active' : ''}" data-act="filter-tag" data-tag="${t}">${t}</button>`)
+  const scope = state.noteFilter.scope || 'all';
+  const tags = ['全部', ...store.getTags()];
+  if (tag !== '全部' && !tags.includes(tag)) tags.push(tag);
+  const chips = tags
+    .map((t) => `<button type="button" class="chip${tag === t ? ' active' : ''}" data-act="filter-tag" data-tag="${escAttr(t)}">${esc(t)}</button>`)
     .join('');
-  return `${backupHintHtml()}<input id="note-search" type="search" placeholder="搜索笔记内容、转写、AI 稿（空格分隔多个词）" value="${escAttr(q)}" autocomplete="off" enterkeyhint="search">
-    <div class="chips mt12" role="group" aria-label="按标签筛选">${chips}</div>
+  const starChip = `<button type="button" class="chip${state.noteFilter.starredOnly ? ' active' : ''}" data-act="filter-star">★ 星标</button>`;
+  const scopeOpts = SEARCH_SCOPES.map(
+    (s) => `<option value="${s.id}"${scope === s.id ? ' selected' : ''}>${esc(s.label)}</option>`
+  ).join('');
+  return `${backupHintHtml()}
+    <div class="search-row">
+      <input id="note-search" type="search" placeholder="搜索笔记内容、转写、AI 稿（空格分隔多个词）" value="${escAttr(q)}" autocomplete="off" enterkeyhint="search">
+      <select id="note-scope" aria-label="搜索范围">${scopeOpts}</select>
+    </div>
+    <div class="chips mt12" role="group" aria-label="按标签筛选">${chips}${starChip}</div>
     <div id="notes-list" class="mt8">${notesListHtml()}</div>`;
 }
 
@@ -962,9 +1266,12 @@ function renderNoteDetail(id) {
   if (!note) return `<div class="empty">这条笔记不存在或已被删除</div>`;
 
   if (state.editingNote && state.editDraft) {
-    const tagChips = store.TAGS.map(
-      (t) => `<button type="button" class="chip${state.editDraft.tag === t ? ' active' : ''}" data-act="edit-tag" data-tag="${t}">${t}</button>`
-    ).join('');
+    const tagChips = store
+      .getTags()
+      .map(
+        (t) => `<button type="button" class="chip${state.editDraft.tag === t ? ' active' : ''}" data-act="edit-tag" data-tag="${escAttr(t)}">${esc(t)}</button>`
+      )
+      .join('');
     return `<div class="mt8">
       <label class="field-label">标签</label>
       <div class="chips">${tagChips}</div>
@@ -978,6 +1285,10 @@ function renderNoteDetail(id) {
   }
 
   let html = '';
+  const missingIds = state.missingAudio[id] || [];
+  if (missingIds.length) {
+    html += `<div class="warn mt8" id="missing-audio-warn">检测到 ${missingIds.length} 段录音的音频文件在本机已丢失（可能被清理，或未随备份恢复）。转写文字仍保留；可重新录音，或导入含录音的完整备份恢复音频。</div>`;
+  }
   if (state.recActive && state.recTarget && state.recTarget.type === 'note' && state.recTarget.noteId === id) {
     html += recPanelHtml();
   } else if (state.recSaving) {
@@ -994,6 +1305,7 @@ function renderNoteDetail(id) {
     ${String(note.content || '').trim() ? `<p class="note-text">${esc(note.content)}</p>` : `<p class="note-text placeholder">（无文字草稿）</p>`}
     <div class="row mt12">
       <button class="btn small" type="button" data-act="note-open-edit" data-id="${escAttr(note.id)}">编辑草稿</button>
+      <button class="btn small" type="button" data-act="note-star" data-id="${escAttr(note.id)}">${note.starred ? '★ 取消星标' : '☆ 星标'}</button>
     </div>
   </div>`;
 
@@ -1017,7 +1329,11 @@ function renderNoteDetail(id) {
         <button class="btn" type="button" data-act="ai-edit-cancel">取消</button>
       </div>`;
   } else if (note.aiText) {
-    html += `<div class="block-body ai"><p class="note-text">${esc(note.aiText)}</p></div>`;
+    html += `<div class="block-body ai"><p class="note-text">${esc(note.aiText)}</p></div>
+      <div class="row mt8">
+        <button class="btn small primary" type="button" data-act="note-copy-ai" data-id="${escAttr(note.id)}">一键复制润色稿</button>
+        <span class="muted">原文与润色稿都已保存</span>
+      </div>`;
   } else {
     html += `<div class="block-body"><p class="muted" style="margin:0">还没有润色稿。点下方按钮，AI 会补全语句、理顺逻辑、修正语病，不改原意。</p></div>`;
   }
@@ -1050,8 +1366,10 @@ function renderNoteDetail(id) {
   const terr = state.errors.todos;
   const todoSrc = String(note.aiText || '').trim() || String(note.content || '').trim();
   const cands = Array.isArray(note.todoCandidates) ? note.todoCandidates : [];
+  const selCount = cands.filter((_, i) => state.todoSel.has(i)).length;
+  const allTodoSelected = cands.length > 0 && selCount === cands.length;
   html += `<div class="block" id="todo-block">
-    <div class="block-title"><span>待办提取</span>${cands.length ? `<span class="badge">待确认 ${cands.length}</span>` : ''}</div>`;
+    <div class="block-title"><span>待办提取</span>${cands.length ? `<button class="btn link" type="button" data-act="todo-select-all" data-id="${escAttr(note.id)}">${allTodoSelected ? '取消全选' : '全选'}</button>` : ''}${cands.length ? `<span class="badge">待确认 ${cands.length}</span>` : ''}</div>`;
   if (todosBusy) {
     html += `<div class="block-body"><p class="muted" style="margin:0">AI 正在从内容里找待办…</p></div>`;
   } else if (cands.length) {
@@ -1060,7 +1378,10 @@ function renderNoteDetail(id) {
         const d = todoDueDate(c);
         const when = d ? '建议提醒：' + fmtRemind(d.toISOString()) : '未识别到具体时间（设为 1 小时后）';
         return `<div class="todo-cand">
-          <div class="todo-cand-text">${esc(c.text || '')}</div>
+          <label class="todo-cand-head">
+            <input type="checkbox" data-pick-todo="${i}"${state.todoSel.has(i) ? ' checked' : ''} aria-label="选择这条待办">
+            <span class="todo-cand-text">${esc(c.text || '')}</span>
+          </label>
           <div class="todo-cand-when">${esc(when)}</div>
           <div class="row mt8">
             <button class="btn small primary" type="button" data-act="todo-remind" data-id="${escAttr(note.id)}" data-idx="${i}">设为提醒</button>
@@ -1068,7 +1389,13 @@ function renderNoteDetail(id) {
           </div>
         </div>`;
       })
-      .join('')}</div>`;
+      .join('')}
+      <div class="row mt8 todo-batch-row">
+        <button class="btn small primary" type="button" data-act="todo-batch-remind" data-id="${escAttr(note.id)}"${selCount ? '' : ' disabled'}>批量设为提醒（<span id="todo-batch-count">${selCount}</span>）</button>
+        <button class="btn small" type="button" data-act="todo-batch-ics" data-id="${escAttr(note.id)}"${selCount ? '' : ' disabled'}>批量导出日历（.ics）</button>
+      </div>
+      <p class="hint">勾选后可批量处理：每条待办会各自生成一条提醒（标签「待办」），或合并导出为一个日历文件（.ics）。</p>
+    </div>`;
   } else {
     html += `<div class="block-body"><p class="muted" style="margin:0">把内容里「要去做的事」抽出来：识别到明确时间就连时间一起设为提醒，没识别到时间就默认 1 小时后，设好还能改。</p></div>`;
   }
@@ -1086,9 +1413,13 @@ function renderNoteDetail(id) {
   const tonightLabel = nowH < 20 ? '今晚 20:00' : '明晚 20:00';
   const tonightDay = nowH < 20 ? '' : ' data-day="1"';
   html += `<div class="block" id="remind-block">
-    <div class="block-title"><span>定时提醒</span>${remindSet ? `<span class="badge remind${remindDue ? ' due' : ''}">${esc(fmtRemind(note.remindAt))}</span>` : ''}</div>`;
+    <div class="block-title"><span>定时提醒</span>${remindSet ? `<span class="badge remind${remindDue ? ' due' : ''}">${esc(fmtRemind(note.remindAt))}</span>` : ''}</div>
+    <div class="remind-modes">
+      <div class="remind-mode"><strong>前台弹窗提醒</strong><span>仅 App 打开时有效：到点弹出全屏卡片、循环响铃并尝试系统通知。</span></div>
+      <div class="remind-mode"><strong>系统日历提醒（.ics）</strong><span>锁屏 / 退出 App 也可用：导入系统日历后，由 iPhone 系统日历准时提醒。</span></div>
+    </div>`;
   if (remindSet) {
-    html += `<p class="muted" style="margin:0 0 8px">已设定：${esc(formatTime(note.remindAt))}。到点会弹出全屏闹钟卡片并持续响铃（页面开着才有效）；要锁屏/退出也提醒，点「添加到系统日历」。</p>
+    html += `<p class="muted" style="margin:0 0 8px">已设定：${esc(formatTime(note.remindAt))}。App 开着时到点会弹全屏卡片并响铃；要锁屏也能响，点「添加到系统日历」生成 .ics。</p>
       <div class="row">
         <button class="btn small" type="button" data-act="remind-done" data-id="${escAttr(note.id)}">完成</button>
         <button class="btn small" type="button" data-act="remind-ics" data-id="${escAttr(note.id)}">添加到系统日历</button>
@@ -1105,7 +1436,7 @@ function renderNoteDetail(id) {
       <button class="chip" type="button" data-act="remind-quick" data-id="${escAttr(note.id)}" data-tod="20:00"${tonightDay}>${tonightLabel}</button>
       <button class="chip" type="button" data-act="remind-quick" data-id="${escAttr(note.id)}" data-tod="09:00" data-day="1">明早 9:00</button>
     </div>
-    <p class="hint">到点后（页面开着时）会弹出全屏提醒卡片，循环响铃直到你点「完成」或「稍后」。iPhone 锁屏或退出后网页无法自己响铃：点「添加到系统日历」，打开下载的 .ics 点「添加」，由系统日历准时提醒（最可靠）。</p>
+    <p class="hint">前台弹窗提醒依赖 App 打开；iPhone 锁屏或退出后网页无法自己响铃（系统限制）。需要锁屏也提醒时，请点「添加到系统日历」生成 .ics，在「文件」里打开后点「添加」。</p>
   </div>`;
 
   // 4. 录音与转写（可选，放在文字之后；没有录音时收起，保持备忘录的简洁）
@@ -1123,11 +1454,16 @@ function renderNoteDetail(id) {
     const busy = state.busy === key;
     const err = state.errors[key];
     const dur = r.duration ? fmtDur(r.duration) : '时长未知';
-    html += `<div class="rec-item">
+    const lost = missingIds.includes(r.id);
+    html += `<div class="rec-item${lost ? ' rec-missing' : ''}">
       <div class="rec-item-head"><span>录音 ${i + 1} · ${dur} · ${fmtSize(r.size || 0)}</span><span class="muted">${esc(fmtClock(r.createdAt))}</span></div>
-      <audio controls preload="none" data-audio-id="${escAttr(r.id)}"></audio>
+      ${
+        lost
+          ? `<div class="warn">音频文件已丢失，无法播放或转写；转写文字仍保留。</div>`
+          : `<audio controls preload="none" data-audio-id="${escAttr(r.id)}"></audio>`
+      }
       <div class="row mt8">
-        <button class="btn small${r.transcript ? '' : ' primary'}" type="button" data-act="asr" data-note="${escAttr(note.id)}" data-rec="${escAttr(r.id)}"${busy ? ' disabled' : ''}>${busy ? '转写中…' : r.transcript ? '重新转写' : '转写为文字'}</button>
+        <button class="btn small${r.transcript ? '' : ' primary'}" type="button" data-act="asr" data-note="${escAttr(note.id)}" data-rec="${escAttr(r.id)}"${busy || lost ? ' disabled' : ''}>${busy ? '转写中…' : r.transcript ? '重新转写' : '转写为文字'}</button>
         <button class="btn small danger" type="button" data-act="rec-delete" data-note="${escAttr(note.id)}" data-rec="${escAttr(r.id)}"${busy ? ' disabled' : ''}>删除录音</button>
       </div>
       ${err ? `<div class="error">${esc(err)}</div>` : ''}
@@ -1137,6 +1473,7 @@ function renderNoteDetail(id) {
   html += `<div class="row mt12">
       ${state.recActive ? '' : `<button class="btn small" type="button" data-act="note-record" data-id="${escAttr(note.id)}">添加录音</button>`}
     </div>
+    <p class="hint">${esc(REC_IOS_TIP)}</p>
   </div>`;
   }
 
@@ -1161,10 +1498,20 @@ function renderNoteDetail(id) {
     <p class="hint">基于草稿 + 全部录音转写生成，结果单独保存，不会改动原始草稿、润色稿和转写；对结果不满意可以重新整理。${hasMemoryMaterial ? '' : '（需要先有文字草稿或录音转写）'}</p>
   </div>`;
 
-  // 5. 底部操作
+  // 5. Markdown 预览（可选）
+  const mdOpen = !!(state.mdPreview && state.mdPreview.type === 'note' && state.mdPreview.id === note.id);
+  if (mdOpen) {
+    html += `<div class="block" id="md-preview-block">
+      <div class="block-title"><span>Markdown 预览</span><button class="btn link" type="button" data-act="md-preview-close">关闭预览</button></div>
+      <div class="md-body">${renderMarkdown(noteToMarkdown(note))}</div>
+    </div>`;
+  }
+
+  // 6. 底部操作
   html += `<div class="row mt24">
       <button class="btn" type="button" data-act="note-export" data-id="${escAttr(note.id)}">导出 Markdown</button>
       <button class="btn" type="button" data-act="note-copy" data-id="${escAttr(note.id)}">复制 Markdown</button>
+      <button class="btn" type="button" data-act="md-preview" data-kind="note" data-id="${escAttr(note.id)}">${mdOpen ? '关闭 Markdown 预览' : 'Markdown 预览'}</button>
       <button class="btn danger" type="button" data-act="note-delete" data-id="${escAttr(note.id)}">删除笔记</button>
     </div>
     <p class="hint">数据只保存在本机，清除浏览器数据会丢失。重要内容请及时导出 Markdown，或到「设置」导出备份。</p>`;
@@ -1206,6 +1553,8 @@ function openNote(id) {
   state.editDraft = null;
   state.aiEdit = null;
   state.noteRecOpen = false;
+  state.todoSel = new Set();
+  state.mdPreview = null;
   state.errors = {};
   pushHistory();
   render();
@@ -1251,13 +1600,24 @@ function pendingHtml() {
 }
 
 function renderRecord() {
-  const tagChips = store.TAGS.map(
-    (t) => `<button type="button" class="chip${state.draft.tag === t ? ' active' : ''}" data-act="draft-tag" data-tag="${t}">${t}</button>`
-  ).join('');
+  const tagChips = store
+    .getTags()
+    .map(
+      (t) => `<button type="button" class="chip${state.draft.tag === t ? ' active' : ''}" data-act="draft-tag" data-tag="${escAttr(t)}">${esc(t)}</button>`
+    )
+    .join('');
+  const addTagHtml = state.newTagOpen
+    ? `<div class="row mt8" id="new-tag-row">
+        <input id="new-tag-input" type="text" class="grow" maxlength="12" placeholder="新标签名（最多 12 字）" autocomplete="off">
+        <button class="btn small primary" type="button" data-act="tag-add-confirm">保存标签</button>
+        <button class="btn small" type="button" data-act="tag-add-cancel">取消</button>
+      </div>`
+    : '';
   const voiceBusy = state.busy === 'voice';
   const anyBusy = !!state.busy;
 
-  let html = `<div class="chips" role="group" aria-label="笔记标签">${tagChips}</div>
+  let html = `<div class="chips" role="group" aria-label="笔记标签">${tagChips}<button type="button" class="chip chip-add" data-act="tag-open">＋ 新标签</button></div>
+    ${addTagHtml}
     ${upcomingRemindersHtml()}
     <textarea id="draft" class="mt12" rows="7" placeholder="随手写，不用通顺、不用完整……&#10;也可以点下方「语音输入」说一段，自动转成文字并润色" autocomplete="off">${esc(state.draft.content)}</textarea>`;
 
@@ -1269,7 +1629,8 @@ function renderRecord() {
   } else if (state.recStarting) {
     html += `<div class="card"><p class="muted" style="margin:0">等待麦克风授权…</p></div>`;
   } else {
-    html += `<button class="btn block mt12" type="button" data-act="voice-start"${anyBusy ? ' disabled' : ''}>语音输入（说完自动转文字并润色）</button>`;
+    html += `<button class="btn block mt12" type="button" data-act="voice-start"${anyBusy ? ' disabled' : ''}>语音输入（说完自动转文字并润色）</button>
+      <p class="hint">${esc(REC_IOS_TIP)}</p>`;
   }
   if (state.errors.voice) html += `<div class="error">${esc(state.errors.voice)}</div>`;
 
@@ -1282,10 +1643,13 @@ function renderRecord() {
   html += pendingHtml();
 
   html += `<div class="row mt12">
+      <button class="btn link" type="button" data-act="paste-clipboard">从剪贴板导入</button>
+      <span class="muted">·</span>
       <button class="btn link" type="button" data-act="upload-audio">导入音频文件转文字</button>
       <span class="muted">·</span>
       <button class="btn link" type="button" data-act="go-notes">全部笔记 ›</button>
     </div>
+    <p class="hint">${esc(REC_IOS_TIP)}</p>
     <input type="file" id="audio-file" class="visually-hidden" accept="audio/*,.m4a,.mp3,.wav,.aac,.webm,.ogg,.amr,.flac" tabindex="-1" aria-hidden="true">`;
   return html;
 }
@@ -1316,6 +1680,10 @@ async function saveAndPolish() {
     toast('先写点内容，再点「AI 润色并保存」');
     return;
   }
+  if (!(await confirmAiCall())) {
+    toast('已取消调用 AI');
+    return;
+  }
   const note = store.addNote({ content, tag: state.draft.tag });
   state.draft = { content: '', tag: state.draft.tag };
   store.saveDraft(state.draft);
@@ -1326,7 +1694,7 @@ async function saveAndPolish() {
   state.errors = {};
   pushHistory();
   window.scrollTo(0, 0);
-  await runPolish(note.id);
+  await runPolish(note.id, { skipConfirm: true });
 }
 
 // ---------------- 定时提醒 ----------------
@@ -1614,6 +1982,10 @@ function renderMinutes() {
   const sel = state.minuteSel;
   const allSelected = notes.length > 0 && notes.every((n) => sel.has(n.id));
   const busy = state.busy === 'minutes';
+  const tpls = store.getMinuteTemplates();
+  const tplOpts = tpls.length
+    ? tpls.map((t) => `<option value="${escAttr(t.id)}">${esc(t.name)}</option>`).join('')
+    : '<option value="">（还没有模板）</option>';
 
   let html = `<div class="set-title" style="margin-top:2px">新建会议纪要</div>
     <p class="hint" style="margin-top:2px">勾选本次会议的速记笔记（原始草稿与录音转写会一起作为材料），填写时间和参会人，一键生成结构化纪要。</p>
@@ -1622,6 +1994,20 @@ function renderMinutes() {
       <input id="min-time" type="datetime-local" value="${escAttr(state.minuteForm.time)}">
       <label class="field-label mt12" for="min-att">参会人（手动填写）</label>
       <input id="min-att" type="text" placeholder="例如：张三、李四、王五" value="${escAttr(state.minuteForm.attendees)}" autocomplete="off">
+      <label class="field-label mt12" for="min-topics">议题（可选，每行一条，可存为模板）</label>
+      <textarea id="min-topics" rows="2" placeholder="例如：Q4 预算&#10;人员安排">${esc(state.minuteForm.topics)}</textarea>
+      <div class="tpl-box mt12">
+        <div class="row">
+          <select id="min-tpl-select" class="grow" aria-label="纪要模板">${tplOpts}</select>
+          <button class="btn small" type="button" data-act="min-tpl-apply"${tpls.length ? '' : ' disabled'}>一键填充</button>
+          <button class="btn small danger" type="button" data-act="min-tpl-delete"${tpls.length ? '' : ' disabled'}>删除</button>
+        </div>
+        <div class="row mt8">
+          <input id="min-tpl-name" type="text" class="grow" maxlength="20" placeholder="模板名称（如：周会）" autocomplete="off">
+          <button class="btn small" type="button" data-act="min-tpl-save">保存当前为模板</button>
+        </div>
+        <p class="hint">模板会保存当前填写的参会人与议题（每行一条），下次点「一键填充」即可带入；可保存多套。</p>
+      </div>
       <div class="row between mt12">
         <span class="field-label" style="margin:0">选择笔记（可多选）</span>
         <button id="btn-pick-all" class="btn link" type="button" data-act="min-pick-all">${allSelected ? '取消全选' : '全选'}</button>
@@ -1684,13 +2070,18 @@ async function runGenerateMinutes() {
     render();
     return;
   }
+  if (!(await confirmAiCall())) {
+    toast('已取消调用 AI');
+    return;
+  }
   const timeRaw = state.minuteForm.time || localDatetimeValue(new Date());
   const timeHuman = humanDatetime(timeRaw);
   const attendees = state.minuteForm.attendees.trim();
+  const topics = splitLines(state.minuteForm.topics);
   state.busy = 'minutes';
   render();
   try {
-    const res = await api.generateMinutes(notes, { time: timeHuman, attendees });
+    const res = await api.generateMinutes(notes, { time: timeHuman, attendees, topics });
     const now = new Date().toISOString();
     const minute = {
       id: store.uid('m'),
@@ -1773,10 +2164,18 @@ function renderMinuteDetail(id) {
   html += minuteSection('要点', m.points);
   html += minuteSection('待办事项', m.todos);
   html += minuteSection('结论', m.conclusions);
+  const mdOpen = !!(state.mdPreview && state.mdPreview.type === 'minute' && state.mdPreview.id === m.id);
+  if (mdOpen) {
+    html += `<div class="block" id="md-preview-block">
+      <div class="block-title"><span>Markdown 预览</span><button class="btn link" type="button" data-act="md-preview-close">关闭预览</button></div>
+      <div class="md-body">${renderMarkdown(minuteToMarkdown(m))}</div>
+    </div>`;
+  }
   html += `<div class="row mt24">
       <button class="btn" type="button" data-act="minute-edit" data-id="${escAttr(m.id)}">编辑纪要</button>
       <button class="btn" type="button" data-act="minute-export" data-id="${escAttr(m.id)}">导出 Markdown</button>
       <button class="btn" type="button" data-act="minute-copy" data-id="${escAttr(m.id)}">复制 Markdown</button>
+      <button class="btn" type="button" data-act="md-preview" data-kind="minute" data-id="${escAttr(m.id)}">${mdOpen ? '关闭 Markdown 预览' : 'Markdown 预览'}</button>
       <button class="btn danger" type="button" data-act="minute-delete" data-id="${escAttr(m.id)}">删除纪要</button>
     </div>
     <p class="hint">${m.sourceTitles && m.sourceTitles.length ? `由 ${m.sourceTitles.length} 条笔记生成：${esc(m.sourceTitles.join('；'))}。` : ''}生成时间 ${esc(formatTime(m.createdAt))}。重要纪要请及时导出备份，数据只保存在本机。</p>`;
@@ -1837,6 +2236,8 @@ function presetOptionsHtml(presets, cur) {
 function renderSettings() {
   const s = store.getSettings();
   const asrReuse = !!s.asr.reuseText;
+  const customTags = store.getCustomTags();
+  const theme = (s.ui && s.ui.theme) || 'auto';
 
   const textCard = `<div class="card" style="margin-top:8px">
       <label class="field-label" for="set-text-preset">服务商预设</label>
@@ -1845,6 +2246,7 @@ function renderSettings() {
       <input id="set-text-url" type="text" inputmode="url" autocapitalize="off" autocomplete="off" spellcheck="false" value="${escAttr(s.text.baseUrl)}" data-setting="text.baseUrl" placeholder="https://api.deepseek.com/v1">
       <label class="field-label mt12" for="set-text-key">API Key（只保存在本机）</label>
       <input id="set-text-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" value="${escAttr(s.text.apiKey)}" data-setting="text.apiKey" placeholder="sk-...">
+      <div class="warn key-risk">API Key 风险提示：Key 只保存在本机浏览器，但任何能使用这台设备或浏览器的人都能在设置里查看、复制或调用它。请不要截图、转发给他人或写进共享文档；怀疑泄露请立刻到服务商控制台吊销并重新生成。可在下方「隐私与安全」开启「调用 AI 前确认」。</div>
       <label class="field-label mt12" for="set-text-model">模型名</label>
       <input id="set-text-model" type="text" autocapitalize="off" autocomplete="off" spellcheck="false" value="${escAttr(s.text.model)}" data-setting="text.model" placeholder="deepseek-chat">
       <p class="hint">接口需兼容 OpenAI 的 /chat/completions。修改后自动保存；如提示“网络请求失败”，多半是该服务不允许浏览器直连（跨域 CORS），可换服务商或按部署说明搭转发代理。</p>
@@ -1864,11 +2266,21 @@ function renderSettings() {
         <input id="set-asr-url" type="text" inputmode="url" autocapitalize="off" autocomplete="off" spellcheck="false" value="${escAttr(s.asr.baseUrl)}" data-setting="asr.baseUrl" placeholder="https://api.siliconflow.cn/v1">
         <label class="field-label mt12" for="set-asr-key">API Key（只保存在本机）</label>
         <input id="set-asr-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" value="${escAttr(s.asr.apiKey)}" data-setting="asr.apiKey" placeholder="sk-...">
+        <div class="warn key-risk">API Key 风险提示：转写 Key 同样只保存在本机浏览器，任何能使用这台设备或浏览器的人都能看到或调用它；不要截图或发给他人，泄露后请立刻到服务商控制台吊销重建。</div>
         <label class="field-label mt12" for="set-asr-model">模型名</label>
         <input id="set-asr-model" type="text" autocapitalize="off" autocomplete="off" spellcheck="false" value="${escAttr(s.asr.model)}" data-setting="asr.model" placeholder="FunAudioLLM/SenseVoiceSmall">`
       }
       <p class="hint">转写走 OpenAI 兼容的 /audio/transcriptions（上传音频文件）。不同服务商开放情况不同，以服务商控制台为准；修改后自动保存。</p>
     </div>`;
+
+  const tagChips = customTags.length
+    ? customTags
+        .map(
+          (t) =>
+            `<span class="chip tag-manage">${esc(t)}<button class="tag-del" type="button" data-act="tag-delete" data-tag="${escAttr(t)}" aria-label="删除标签 ${escAttr(t)}">×</button></span>`
+        )
+        .join('')
+    : '<span class="muted">还没有自定义标签；到「记录」页点「＋ 新标签」添加。</span>';
 
   return `<div class="set-title" style="margin-top:2px">文本模型（用于 AI 补齐润色、生成纪要）</div>
     ${textCard}
@@ -1881,29 +2293,51 @@ function renderSettings() {
         <button class="btn" type="button" data-act="ask-notify">开启系统通知</button>
         <button class="btn" type="button" data-act="test-alarm">测试响铃</button>
       </div>
-      <p class="hint">到点后若本页开着：弹出全屏闹钟卡片、循环响铃并尽量震动，发系统通知，直到你点「完成」或「稍后」。iPhone 锁屏或退出后网页无法自己响铃（系统限制，开任何权限都不行）：设置提醒后选「加入系统日历」，在「文件」里点开下载的 .ics 点「添加」，由系统日历准时响铃。</p>
+      <p class="hint"><b>前台弹窗提醒</b>（仅 App 打开时有效）：到点弹出全屏闹钟卡片、循环响铃并尽量震动，发系统通知，直到你点「完成」或「稍后」。<b>系统日历提醒（.ics）</b>（锁屏/退出也可用）：设置提醒后选「加入系统日历」，在「文件」里点开下载的 .ics 点「添加」，由系统日历准时响铃。iPhone 锁屏或退出后网页无法自己响铃（系统限制，开任何权限都不行）。</p>
     </div>
     <div class="set-title">数据与备份</div>
     <div class="card" style="margin-top:8px">
       <p class="muted" id="storage-usage" style="margin:0;line-height:1.6">正在统计本机存储占用…</p>
+      <p class="muted" id="backup-estimate" style="margin:6px 0 0;line-height:1.6">正在估算备份大小…</p>
       <p class="muted" id="backup-status" style="margin:6px 0 0;line-height:1.6">${esc(backupStatusText(store.getBackupMeta().lastBackupAt))}</p>
       <div class="row mt12">
-        <button class="btn" type="button" data-act="export-backup">导出备份（JSON）</button>
-        <button class="btn" type="button" data-act="export-backup-zip">导出备份（含录音）</button>
+        <button id="btn-export-text" class="btn" type="button" data-act="export-backup">导出文字备份（JSON）</button>
+        <button id="btn-export-zip" class="btn" type="button" data-act="export-backup-zip">导出完整备份（含录音）</button>
         <button class="btn" type="button" data-act="import-backup">导入备份</button>
       </div>
       <input type="file" id="backup-file" class="visually-hidden" accept="application/json,.json,application/zip,.zip" tabindex="-1" aria-hidden="true">
-      <p class="hint">备份包含全部笔记、纪要与模型配置（不含 API Key）。<b>JSON</b> 只有文字，体积小；<b>含录音</b> 会把文字和录音音频打成一个 <code>.zip</code>，体积较大。导入两种都可以：选 <code>.zip</code> 时会把备份里的录音写回本机，原有录音不受影响。导出成功后会更新上方的「上次导出备份」时间：超过 7 天没备份，「笔记」页顶部会出现一条提醒。重要纪要也请单独导出 Markdown。</p>
+      <p class="hint"><b>文字备份（JSON）</b>：只有笔记、纪要、标签、模板与模型配置（不含录音与 API Key），体积小；<b>完整备份（含录音 ZIP）</b>：文字 + 全部录音音频打成一个 <code>.zip</code>，体积较大，换机/防丢推荐用这个。导入前会先校验文件，校验失败不会改动现有笔记；导入时可选择<b>覆盖</b>或<b>追加</b>。导出成功后会更新「上次导出备份」时间：超过 7 天没备份，「笔记」页顶部会出现提醒。重要纪要也请单独导出 Markdown。</p>
       <div class="row mt16">
         <button class="btn danger" type="button" data-act="clear-all">清空全部数据</button>
       </div>
-      <p class="hint">清空会删除全部笔记、纪要、录音和草稿（保留设置与 API Key），不可恢复。</p>
+      <p class="hint">清空会删除全部笔记、纪要、录音和草稿（保留设置、API Key 与自定义标签），不可恢复。</p>
+    </div>
+    <div class="set-title">自定义标签</div>
+    <div class="card" style="margin-top:8px">
+      <p class="muted" style="margin:0 0 8px;line-height:1.6">默认标签：会议 / 待办 / 随手记。自定义标签可在「记录」页点「＋ 新标签」添加；删除后使用该标签的笔记会改回「随手记」。</p>
+      <div class="chips">${tagChips}</div>
+    </div>
+    <div class="set-title">隐私与安全</div>
+    <div class="card" style="margin-top:8px">
+      <label class="check-row" style="padding-top:0">
+        <input type="checkbox" data-setting="privacy.confirmKey"${s.privacy.confirmKey ? ' checked' : ''}>
+        <span>调用 AI 前确认是否使用已保存的 API Key</span>
+      </label>
+      <p class="hint">开启后，每次 AI 润色、转写、回忆整理、待办提取、生成纪要前都会弹窗确认，避免无意中把内容发给模型服务。</p>
+      <label class="field-label mt12" for="set-theme">外观</label>
+      <select id="set-theme" data-setting="ui.theme">
+        <option value="auto"${theme === 'auto' ? ' selected' : ''}>跟随系统</option>
+        <option value="light"${theme === 'light' ? ' selected' : ''}>浅色</option>
+        <option value="dark"${theme === 'dark' ? ' selected' : ''}>深色</option>
+      </select>
     </div>
     <div class="set-title">关于</div>
     <div class="card" style="margin-top:8px">
       <p class="muted" style="margin:0;line-height:1.75">随心记 · AI 备忘录（本地优先 PWA）<br>所有笔记、纪要、录音仅保存在这台设备的浏览器中，不上传任何服务器（AI 润色、转写时才会把对应文字/音频发给你配置的模型服务）。<br>录音前请确认现场允许录音，遵守所在场所的合规要求。<br>版本 v${APP_VERSION}</p>
       <div class="row mt12">
         <button class="btn" type="button" data-act="check-update">检查更新</button>
+        <button class="btn" type="button" data-act="open-privacy">隐私说明</button>
+        <button class="btn" type="button" data-act="copy-share-text">复制推荐文案</button>
       </div>
       <p class="hint">联网时会自动使用最新版；如果刚发过新版而界面还是旧的，点一下「检查更新」即可强制刷新（不会删除笔记与设置）。</p>
     </div>`;
@@ -1911,9 +2345,12 @@ function renderSettings() {
 
 async function fillStorageUsage() {
   let text = '';
+  let estimateText = '';
+  let textBytes = 0;
+  let zipEstimate = 0;
+  let audioCount = 0;
   try {
     let audioBytes = 0;
-    let audioCount = 0;
     try {
       const metas = await store.getAllAudioMeta();
       audioCount = metas.length;
@@ -1933,11 +2370,26 @@ async function fillStorageUsage() {
       /* 忽略 */
     }
     text = `本机现有：笔记 ${notes} 条、纪要 ${minutes} 条、录音 ${audioCount} 段（${fmtSize(audioBytes)}）${quotaText}。`;
+    // 备份大小预估：文字备份 = JSON 字节数；完整备份 = 文字 + 录音 + zip 头部开销
+    try {
+      textBytes = new Blob([JSON.stringify(store.buildBackup(), null, 2)]).size;
+    } catch (e) {
+      textBytes = 0;
+    }
+    zipEstimate = textBytes + audioBytes + audioCount * 160 + 512;
+    estimateText = `预估大小：文字备份约 ${fmtSize(textBytes)}；含录音完整备份约 ${fmtSize(zipEstimate)}（录音 ${audioCount} 段，共 ${fmtSize(audioBytes)}）。`;
   } catch (e) {
     text = '无法统计存储占用';
+    estimateText = '无法估算备份大小';
   }
   const el = document.getElementById('storage-usage');
   if (el) el.textContent = text;
+  const estEl = document.getElementById('backup-estimate');
+  if (estEl) estEl.textContent = estimateText;
+  const btnText = document.getElementById('btn-export-text');
+  if (btnText) btnText.textContent = `导出文字备份（约 ${fmtSize(textBytes)}）`;
+  const btnZip = document.getElementById('btn-export-zip');
+  if (btnZip) btnZip.textContent = `导出完整备份（含录音，约 ${fmtSize(zipEstimate)}）`;
 }
 
 function applyPreset(presetId) {
@@ -1971,23 +2423,24 @@ function mimeFromExt(name) {
 }
 
 async function handleBackupImport(file) {
+  let obj = null;
+  let audioEntries = [];
+  // 第一步：解析 + 校验（全部通过之前不碰任何现有数据）
   try {
     const buf = new Uint8Array(await file.arrayBuffer());
     // 按文件头判断是 zip 还是纯 JSON，不依赖扩展名
     const isZip = buf.length > 4 && buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05);
-    let obj;
-    let audioEntries = [];
     if (isZip) {
       const entries = await readZip(buf);
       const jsonEntry = entries.find((e) => e.name === 'backup.json') || entries.find((e) => /\.json$/i.test(e.name));
       if (!jsonEntry) throw new Error('zip 里没有 backup.json，不是本应用导出的备份');
-      if (jsonEntry.method !== 0) throw new Error('暂不支持压缩过的备份 zip，请用本应用「导出备份（含录音）」生成的包');
+      if (jsonEntry.method !== 0) throw new Error('暂不支持压缩过的备份 zip，请用本应用「导出完整备份（含录音）」生成的包');
       try {
         obj = JSON.parse(new TextDecoder().decode(jsonEntry.data));
       } catch (e) {
         throw new Error('备份清单不是有效的 JSON');
       }
-      audioEntries = entries.filter((e) => e.name.indexOf('audio/') === 0 && e.data.length > 0);
+      audioEntries = entries.filter((e) => e.name.indexOf('audio/') === 0 && e.data && e.data.length > 0);
     } else {
       try {
         obj = JSON.parse(new TextDecoder().decode(buf));
@@ -1995,35 +2448,60 @@ async function handleBackupImport(file) {
         throw new Error('不是有效的 JSON 或 zip 备份文件');
       }
     }
-    const cnt = Array.isArray(obj.notes) ? obj.notes.length : 0;
-    const mcnt = Array.isArray(obj.minutes) ? obj.minutes.length : 0;
-    const audioTip = audioEntries.length
-      ? `并把备份里的 ${audioEntries.length} 段录音写回本机（备份里没有的录音不受影响）`
-      : '（不含录音文件）';
-    const ok = await confirmDialog(
-      `导入备份将覆盖当前全部笔记与纪要，${audioTip}。\n\n备份内容：笔记 ${cnt} 条、纪要 ${mcnt} 条。\n确定导入吗？`,
-      '导入'
-    );
-    if (!ok) return;
-    store.importBackup(obj);
+  } catch (e) {
+    toast('导入失败：' + (e.message || e) + '；现有笔记未改动', 4800);
+    return;
+  }
+  const v = store.validateBackup(obj);
+  if (!v.ok) {
+    toast('备份文件校验失败：' + v.error + '；现有笔记未改动', 5000);
+    return;
+  }
+  const cnt = obj.notes.length;
+  const mcnt = obj.minutes.length;
+  const audioTip = audioEntries.length
+    ? `并把备份里的 ${audioEntries.length} 段录音写回本机`
+    : '（不含录音文件）';
+  const mode = await chooseImportMode(
+    `文件校验通过：笔记 ${cnt} 条、纪要 ${mcnt} 条，录音文件 ${audioEntries.length} 段。\n\n请选择导入方式：\n· 覆盖导入：用备份替换当前全部笔记与纪要（换机/恢复推荐）\n· 追加导入：保留当前内容，把备份追加进来（不会删除现有笔记）\n\n${audioTip}。`
+  );
+  if (!mode) return;
+  try {
+    let importObj = obj;
+    let recMap = null;
+    if (mode === 'append') {
+      // 追加模式：给导入的笔记、纪要、录音都换新 id，避免和现有数据冲突
+      recMap = new Map();
+      const newNotes = obj.notes.map((n) => {
+        const recs = (Array.isArray(n.recordings) ? n.recordings : []).map((r) => {
+          const rid = store.uid('a');
+          recMap.set(r.id, rid);
+          return { ...r, id: rid };
+        });
+        return { ...n, id: store.uid('n'), recordings: recs };
+      });
+      const newMinutes = obj.minutes.map((m) => ({ ...m, id: store.uid('m') }));
+      const newTpls = (Array.isArray(obj.minuteTemplates) ? obj.minuteTemplates : [])
+        .filter((t) => t && typeof t === 'object' && t.id)
+        .map((t) => ({ ...t, id: store.uid('tpl') }));
+      importObj = { ...obj, notes: newNotes, minutes: newMinutes, minuteTemplates: newTpls };
+    }
+    store.importBackup(importObj, { mode });
     // 录音元信息（mime、名称、时长、创建时间）来自笔记里的 recordings 列表，音频内容来自 zip
     let restored = 0;
     let skipped = 0;
     if (audioEntries.length) {
       const metaById = {};
-      obj.notes.forEach((n) => {
+      importObj.notes.forEach((n) => {
         (Array.isArray(n.recordings) ? n.recordings : []).forEach((r) => {
           if (r && r.id) metaById[r.id] = r;
         });
       });
       for (const e of audioEntries) {
-        const id = e.name.slice('audio/'.length).replace(/\.[^./]+$/, '');
-        const meta = metaById[id];
-        if (!meta) {
-          skipped++;
-          continue;
-        }
-        if (e.method !== 0) {
+        const oldId = e.name.slice('audio/'.length).replace(/\.[^./]+$/, '');
+        const id = mode === 'append' && recMap ? recMap.get(oldId) : oldId;
+        const meta = id ? metaById[id] : null;
+        if (!meta || e.method !== 0) {
           skipped++;
           continue;
         }
@@ -2045,25 +2523,29 @@ async function handleBackupImport(file) {
         }
       }
     }
-    state.noteFilter = { q: '', tag: '全部' };
+    state.noteFilter = { q: '', tag: '全部', scope: 'all', starredOnly: false };
+    state.todoSel = new Set();
     render();
     const audioMsg = audioEntries.length ? `、录音 ${restored} 段` + (skipped ? `（${skipped} 段未恢复）` : '') : '';
-    toast(`已导入：笔记 ${cnt} 条、纪要 ${mcnt} 条${audioMsg}`, 3600);
+    toast(`已${mode === 'append' ? '追加导入' : '覆盖导入'}：笔记 ${cnt} 条、纪要 ${mcnt} 条${audioMsg}`, 3800);
   } catch (e) {
-    toast('导入失败：' + (e.message || e), 4200);
+    toast('导入失败：' + (e.message || e) + '；现有笔记未改动', 4600);
   }
 }
 
 async function exportBackup() {
   const data = JSON.stringify(store.buildBackup(), null, 2);
-  const res = await saveTextFile(`随心记-备份-${stamp()}.json`, data, 'application/json;charset=utf-8');
-  if (res === 'shared' || res === 'downloaded') {
+  const filename = `随心记-备份-${dateTag()}-${stamp().split('-')[1]}.json`;
+  const res = await saveTextFile(filename, data, 'application/json;charset=utf-8');
+  if (res === 'shared' || res === 'downloaded' || res === 'share-failed') {
     store.markBackupDone();
-    toast(saveResultTip(res, '备份 JSON（不含录音与 API Key）'), 4400);
+    toast(saveResultTip(res, '文字备份 JSON（不含录音与 API Key）'), 4400);
+    if (res === 'share-failed') showTextPreview('文字备份（JSON）预览', filename, data);
   } else if (res === 'cancelled') {
     toast('已取消导出', 2000);
   } else {
     toast('导出失败，请重试', 3200);
+    showTextPreview('文字备份（JSON）预览', filename, data);
   }
   render();
 }
@@ -2107,8 +2589,8 @@ async function exportBackupZip() {
       }
     }
     const zip = await makeZip(files);
-    const res = await saveFile(`随心记-备份含录音-${stamp()}.zip`, zip, '随心记备份（含录音）');
-    if (res === 'shared' || res === 'downloaded') {
+    const res = await saveFile(`随心记-备份含录音-${dateTag()}-${stamp().split('-')[1]}.zip`, zip, '随心记完整备份（含录音）');
+    if (res === 'shared' || res === 'downloaded' || res === 'share-failed') {
       store.markBackupDone();
       const missTip = missing ? `；另有 ${missing} 段录音音频在本机已找不到，未包含` : '';
       const how = res === 'shared' ? '已打开分享面板' : '已下载';
@@ -2145,18 +2627,198 @@ async function clearAll() {
   }
 }
 
+/** 勾选待办后更新批量按钮的计数与可用状态（不重绘整页，保留勾选状态） */
+function updateTodoBatchUi() {
+  const note = state.sub && state.sub.type === 'note' ? store.getNote(state.sub.id) : null;
+  const cands = note && Array.isArray(note.todoCandidates) ? note.todoCandidates : [];
+  const selCount = cands.filter((_, i) => state.todoSel.has(i)).length;
+  const countEl = document.getElementById('todo-batch-count');
+  if (countEl) countEl.textContent = String(selCount);
+  document.querySelectorAll('[data-act="todo-batch-remind"],[data-act="todo-batch-ics"]').forEach((b) => {
+    b.disabled = selCount === 0;
+  });
+}
+
+// ---------------- 剪贴板 / 分享文案 / 主题 / 引导 ----------------
+async function pasteFromClipboard() {
+  if (!navigator.clipboard || typeof navigator.clipboard.readText !== 'function') {
+    toast('当前浏览器不支持读取剪贴板，请长按输入框手动粘贴', 3600);
+    return;
+  }
+  try {
+    const text = await navigator.clipboard.readText();
+    const incoming = String(text || '').trim();
+    if (!incoming) {
+      toast('剪贴板里没有文字');
+      return;
+    }
+    const prev = String(state.draft.content || '').replace(/\s+$/, '');
+    state.draft.content = prev ? prev + '\n' + incoming : incoming;
+    store.saveDraft(state.draft);
+    render();
+    toast('已把剪贴板内容放到草稿', 2600);
+  } catch (e) {
+    toast('读取剪贴板失败：请在弹窗里允许粘贴，或长按输入框手动粘贴', 3800);
+  }
+}
+
+function shareFriendText() {
+  const url = location.origin + location.pathname + (location.search || '');
+  return (
+    '推荐一个本地优先的 AI 备忘录「随心记」：打开就写、一键润色、原文不覆盖，数据只存在自己手机里，不用注册、没有广告。\n' +
+    '用手机浏览器打开链接，添加到主屏幕即可像 App 一样用（AI 功能需填写自己的 API Key）：\n' +
+    url
+  );
+}
+
+/** 解析当前应使用的主题：light / dark（跟随系统时读 matchMedia） */
+function resolvedTheme() {
+  const s = store.getSettings();
+  const pref = (s.ui && s.ui.theme) || 'auto';
+  if (pref === 'dark' || pref === 'light') return pref;
+  try {
+    return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  } catch (e) {
+    return 'light';
+  }
+}
+
+function applyTheme() {
+  const t = resolvedTheme();
+  document.documentElement.dataset.theme = t;
+  try {
+    document.documentElement.style.colorScheme = t;
+  } catch (e) {
+    /* 忽略 */
+  }
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', t === 'dark' ? '#121212' : '#ffffff');
+}
+
+function renderOnboarding() {
+  const card = $('#onboard-card');
+  if (!card) return;
+  const step = state.onboardStep;
+  let body = '';
+  if (step === 0) {
+    body = `<div class="onboard-step">第 1 步 / 共 3 步</div>
+      <h2 class="onboard-title">欢迎使用随心记</h2>
+      <p class="muted" style="margin:0 0 10px;line-height:1.7">打开就写、一键润色、原文永久保留；笔记和录音只保存在这台设备的浏览器里。</p>
+      <label class="field-label" for="onboard-key">文本模型 API Key（可先跳过，之后到「设置」填写）</label>
+      <input id="onboard-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="sk-..." value="${escAttr(state.onboardKey || '')}">
+      <p class="hint">Key 只保存在本机浏览器，不会上传；不填也能先记录、搜索、备份，只是不能 AI 润色和转写。</p>`;
+  } else if (step === 1) {
+    body = `<div class="onboard-step">第 2 步 / 共 3 步</div>
+      <h2 class="onboard-title">录音与语音输入的限制</h2>
+      <p class="muted" style="line-height:1.8">iOS 上网页录音在<b>锁屏、切后台或来电</b>时会中断，开任何权限都无法绕过。</p>
+      <ul class="onboard-list">
+        <li>短句速记：直接用记录页的「语音输入」，说完自动转文字并润色。</li>
+        <li>长时间对话：先用系统「语音备忘录」录完整段，再回到记录页点「导入音频文件转文字」。</li>
+        <li>录音前请确认现场允许录音，遵守所在场所的合规要求。</li>
+      </ul>`;
+  } else {
+    body = `<div class="onboard-step">第 3 步 / 共 3 步</div>
+      <h2 class="onboard-title">数据只在本机，请定期备份</h2>
+      <p class="muted" style="line-height:1.8">本应用没有账号和云同步。清除 Safari 数据、换手机、删除主屏幕图标或系统清理存储，都可能让笔记和录音丢失。</p>
+      <ul class="onboard-list">
+        <li>到「设置 → 数据与备份」定期导出：<b>文字备份（JSON）</b>体积小，<b>完整备份（含录音 ZIP）</b>换机必备。</li>
+        <li>重要内容也可以单独导出 Markdown 或复制到剪贴板。</li>
+        <li>需要锁屏也响的提醒：设好提醒后选「加入系统日历」（.ics），由系统日历准时提醒。</li>
+      </ul>`;
+  }
+  card.innerHTML = `${body}
+    <div class="row between mt16">
+      <div>${step > 0 ? '<button class="btn small" id="onboard-prev" type="button">上一步</button>' : ''}</div>
+      <div class="row">
+        <button class="btn link" id="onboard-skip" type="button">跳过</button>
+        ${
+          step < 2
+            ? '<button class="btn primary" id="onboard-next" type="button">下一步</button>'
+            : '<button class="btn primary" id="onboard-finish" type="button">开始使用</button>'
+        }
+      </div>
+    </div>`;
+}
+
+function showOnboarding(reset) {
+  if (reset) {
+    state.onboardStep = 0;
+    state.onboardKey = '';
+  }
+  const mask = $('#onboard-mask');
+  if (!mask) return;
+  renderOnboarding();
+  mask.classList.remove('hidden');
+}
+
+function finishOnboarding() {
+  const key = String(state.onboardKey || '').trim();
+  if (key) {
+    const s = store.getSettings();
+    s.text.apiKey = key;
+    store.saveSettings(s);
+  }
+  store.markOnboarded();
+  const mask = $('#onboard-mask');
+  if (mask) mask.classList.add('hidden');
+  render();
+  toast(key ? 'API Key 已保存到本机，可在「设置」修改' : '已跳过填写 API Key，可稍后到「设置」填写', 3000);
+}
+
+// ---------------- 隐私说明页 ----------------
+function renderPrivacy() {
+  return `<div class="card" style="margin-top:8px">
+      <p class="muted" style="margin:0;line-height:1.8">随心记 · AI 备忘录（本地优先 PWA）隐私说明</p>
+    </div>
+    <div class="block">
+      <div class="block-title"><span>数据存在哪里</span></div>
+      <p class="note-text">所有笔记、纪要、标签、纪要模板、草稿和设置都保存在你当前设备的浏览器本地（localStorage）；录音音频保存在本机 IndexedDB。本应用没有账号系统、没有云同步、没有自己的后端服务器，也不会把这些内容上传到任何服务器。</p>
+    </div>
+    <div class="block">
+      <div class="block-title"><span>AI 功能会发送什么</span></div>
+      <p class="note-text">只有你主动点击 AI 润色、语音转写、回忆整理、待办提取、生成纪要时，本应用才会把你选中的对应文字或音频，从浏览器直接发送到你在「设置」里填写的模型服务地址（如硅基流动、DeepSeek 等）。请求由你的设备直连服务商，不经过本应用的托管服务器；这些内容在服务商侧如何处理，取决于该服务商的隐私政策。你可以在「设置 → 隐私与安全」开启「调用 AI 前确认」。</p>
+    </div>
+    <div class="block">
+      <div class="block-title"><span>API Key</span></div>
+      <p class="note-text">API Key 只保存在本机浏览器，不包含在导出的备份文件里，也不会随分享链接传给他人。但任何能使用这台设备或这个浏览器的人都可以在设置中看到或调用它；请不要截图、转发给他人或写进共享文档。怀疑泄露时请立刻到服务商控制台吊销并重新生成。</p>
+    </div>
+    <div class="block">
+      <div class="block-title"><span>分享给朋友使用时</span></div>
+      <p class="note-text">别人打开同一个链接时，网页代码来自托管平台，但每个人的笔记、录音、设置和 API Key 都只存在各自设备的浏览器里，彼此互不可见、不会同步。对方需要填写自己的 API Key 才能使用 AI 功能。</p>
+    </div>
+    <div class="block">
+      <div class="block-title"><span>网页托管与访问日志</span></div>
+      <p class="note-text">应用页面本身托管在第三方静态托管平台（如 workbuddy.host、GitHub Pages），平台可能按其规则记录常规访问日志（如 IP、访问时间）；页面也可能加载托管平台提供的统计脚本。这些日志不包含你的笔记内容。若你自行部署到其他位置，请以该托管方的说明为准。</p>
+    </div>
+    <div class="block">
+      <div class="block-title"><span>提醒与通知</span></div>
+      <p class="note-text">App 打开时的全屏提醒、响铃和系统通知都在本机完成；添加到系统日历的 .ics 文件只包含你选择导出的提醒标题、时间和内容摘要，由系统日历保存。本应用不会向任何服务器发送提醒内容。</p>
+    </div>
+    <div class="block">
+      <div class="block-title"><span>数据删除</span></div>
+      <p class="note-text">删除笔记、清空全部数据、清除 Safari 网站数据或删除主屏幕图标，都会移除对应本地数据且不可恢复；请在操作前导出备份。本应用无法远程删除你设备上的数据，也无法帮你找回已清除的内容。</p>
+    </div>`;
+}
+
 // ---------------- 渲染入口 ----------------
 function renderTopbar() {
   const back = $('#btn-back');
   const title = $('#top-title');
   if (state.sub) {
     back.classList.remove('hidden');
-    title.textContent = state.sub.type === 'note' ? '笔记详情' : '会议纪要';
+    title.textContent =
+      state.sub.type === 'note' ? '笔记详情' : state.sub.type === 'minute' ? '会议纪要' : '隐私说明';
   } else {
     back.classList.add('hidden');
     title.textContent = { record: '随心记 · 备忘录', notes: '笔记', minutes: '会议', settings: '设置' }[state.tab] || '随心记';
   }
-  const activeTab = state.sub ? (state.sub.type === 'note' ? 'notes' : 'minutes') : state.tab;
+  const activeTab = state.sub
+    ? state.sub.type === 'note'
+      ? 'notes'
+      : state.sub.type === 'minute'
+        ? 'minutes'
+        : 'settings'
+    : state.tab;
   document.querySelectorAll('#tabbar button[data-tab]').forEach((b) => {
     b.classList.toggle('active', b.dataset.tab === activeTab);
   });
@@ -2170,6 +2832,7 @@ function render() {
   let html = '';
   if (state.sub && state.sub.type === 'note') html = renderNoteDetail(state.sub.id);
   else if (state.sub && state.sub.type === 'minute') html = renderMinuteDetail(state.sub.id);
+  else if (state.sub && state.sub.type === 'privacy') html = renderPrivacy();
   else if (state.tab === 'notes') html = renderNotes();
   else if (state.tab === 'minutes') html = renderMinutes();
   else if (state.tab === 'settings') html = renderSettings();
@@ -2180,10 +2843,46 @@ function render() {
 
   if (state.sub && state.sub.type === 'note') {
     const n = store.getNote(state.sub.id);
-    if (n) hydrateAudio(view, n);
+    if (n) {
+      hydrateAudio(view, n);
+      checkNoteAudio(n);
+    }
   }
   if (!state.sub && state.tab === 'settings') fillStorageUsage();
   renderAlert();
+}
+
+/** 检测笔记关联的录音音频是否还在本机 IndexedDB 里；丢了就提示（转写文字仍在） */
+let audioCheckBusy = {};
+async function checkNoteAudio(note) {
+  const recs = Array.isArray(note.recordings) ? note.recordings : [];
+  if (!recs.length) {
+    if (state.missingAudio[note.id] && state.missingAudio[note.id].length) {
+      delete state.missingAudio[note.id];
+      if (state.sub && state.sub.type === 'note' && state.sub.id === note.id) render();
+    }
+    return;
+  }
+  if (audioCheckBusy[note.id]) return;
+  audioCheckBusy[note.id] = true;
+  try {
+    let have = new Set();
+    try {
+      const metas = await store.getAllAudioMeta();
+      have = new Set(metas.map((m) => m.id));
+    } catch (e) {
+      return;
+    }
+    const missing = recs.filter((r) => r && r.id && !have.has(r.id)).map((r) => r.id);
+    const prev = state.missingAudio[note.id] || [];
+    if (missing.join(',') !== prev.join(',')) {
+      if (missing.length) state.missingAudio[note.id] = missing;
+      else delete state.missingAudio[note.id];
+      if (state.sub && state.sub.type === 'note' && state.sub.id === note.id) render();
+    }
+  } finally {
+    audioCheckBusy[note.id] = false;
+  }
 }
 
 // ---------------- 事件：点击 ----------------
@@ -2196,6 +2895,35 @@ async function handleAction(act, el) {
       render();
       return;
     }
+    case 'tag-open': {
+      state.newTagOpen = true;
+      render();
+      const input = document.getElementById('new-tag-input');
+      if (input) input.focus({ preventScroll: true });
+      return;
+    }
+    case 'tag-add-cancel': {
+      state.newTagOpen = false;
+      render();
+      return;
+    }
+    case 'tag-add-confirm': {
+      const input = document.getElementById('new-tag-input');
+      const res = store.addTag(input ? input.value : '');
+      if (!res.ok) {
+        toast(res.reason || '添加标签失败');
+        return;
+      }
+      state.draft.tag = res.tag;
+      store.saveDraft(state.draft);
+      state.newTagOpen = false;
+      render();
+      toast(`已添加标签「${res.tag}」并选中`, 2400);
+      return;
+    }
+    case 'paste-clipboard':
+      await pasteFromClipboard();
+      return;
     case 'save-note':
       saveDraftAsNote();
       return;
@@ -2256,6 +2984,11 @@ async function handleAction(act, el) {
       render();
       return;
     }
+    case 'filter-star': {
+      state.noteFilter.starredOnly = !state.noteFilter.starredOnly;
+      render();
+      return;
+    }
     case 'open-note':
       openNote(el.dataset.id);
       return;
@@ -2279,6 +3012,26 @@ async function handleAction(act, el) {
       render();
       return;
     }
+    case 'note-star': {
+      const n = store.getNote(el.dataset.id);
+      if (!n) return;
+      store.updateNote(n.id, { starred: !n.starred });
+      render();
+      toast(n.starred ? '已取消星标' : '已加星标，可在「笔记」页用「★ 星标」筛选', 2600);
+      return;
+    }
+    case 'md-preview': {
+      const kind = el.dataset.kind;
+      const id = el.dataset.id;
+      const same = state.mdPreview && state.mdPreview.type === kind && state.mdPreview.id === id;
+      state.mdPreview = same ? null : { type: kind, id };
+      render();
+      return;
+    }
+    case 'md-preview-close':
+      state.mdPreview = null;
+      render();
+      return;
     case 'edit-tag': {
       if (!state.editDraft) return;
       state.editDraft.tag = el.dataset.tag;
@@ -2381,6 +3134,7 @@ async function handleAction(act, el) {
       const due = todoDueDate(c);
       const when = due || todoFallbackDate();
       cands.splice(idx, 1);
+      state.todoSel = new Set();
       store.updateNote(id, { todoCandidates: cands });
       setRemind(id, when, { offer: false });
       toast(due ? '已设为提醒：' + formatTime(when) : '未识别到具体时间：已设为 1 小时后，可在「定时提醒」里修改', 3600);
@@ -2394,9 +3148,75 @@ async function handleAction(act, el) {
       const cands = Array.isArray(n.todoCandidates) ? n.todoCandidates.slice() : [];
       if (!cands[idx]) return;
       cands.splice(idx, 1);
+      state.todoSel = new Set();
       store.updateNote(id, { todoCandidates: cands });
       render();
       toast('已忽略这条待办');
+      return;
+    }
+    case 'todo-select-all': {
+      const n = store.getNote(el.dataset.id);
+      const cands = n && Array.isArray(n.todoCandidates) ? n.todoCandidates : [];
+      if (!cands.length) return;
+      const all = cands.every((_, i) => state.todoSel.has(i));
+      state.todoSel = all ? new Set() : new Set(cands.map((_, i) => i));
+      render();
+      return;
+    }
+    case 'todo-batch-remind': {
+      const id = el.dataset.id;
+      const n = store.getNote(id);
+      if (!n) return;
+      const cands = Array.isArray(n.todoCandidates) ? n.todoCandidates.slice() : [];
+      const idxs = Array.from(state.todoSel).filter((i) => cands[i]).sort((a, b) => a - b);
+      if (!idxs.length) {
+        toast('请先勾选要处理的待办');
+        return;
+      }
+      const keep = cands.filter((_, i) => !state.todoSel.has(i));
+      store.updateNote(id, { todoCandidates: keep });
+      let made = 0;
+      for (const i of idxs) {
+        const c = cands[i];
+        const due = todoDueDate(c);
+        const when = due || todoFallbackDate();
+        const nn = store.addNote({ content: String(c.text || '').trim(), tag: '待办' });
+        store.updateNote(nn.id, {
+          remindAt: when.toISOString(),
+          remindDone: false,
+          remindFired: false,
+          remindAck: false,
+        });
+        made++;
+      }
+      state.todoSel = new Set();
+      render();
+      toast(`已为 ${made} 条待办分别建立提醒（标签「待办」，有建议时间按建议，否则 1 小时后）`, 4000);
+      return;
+    }
+    case 'todo-batch-ics': {
+      const id = el.dataset.id;
+      const n = store.getNote(id);
+      if (!n) return;
+      const cands = Array.isArray(n.todoCandidates) ? n.todoCandidates : [];
+      const idxs = Array.from(state.todoSel).filter((i) => cands[i]).sort((a, b) => a - b);
+      if (!idxs.length) {
+        toast('请先勾选要导出的待办');
+        return;
+      }
+      try {
+        const items = idxs.map((i) => {
+          const c = cands[i];
+          const due = todoDueDate(c);
+          const when = due || todoFallbackDate();
+          return { id: `${id}-${i}`, text: c.text || '', at: when.toISOString() };
+        });
+        const ics = buildTodoIcs(items);
+        const ok = downloadText(`随心记-待办日历-${dateTag()}.ics`, ics, 'text/calendar;charset=utf-8');
+        toast(ok ? `已导出 ${items.length} 条待办到 .ics：在「文件」里打开导入日历，锁屏也会提醒` : '生成失败，请重试', 4600);
+      } catch (e) {
+        toast('生成待办日历失败：' + (e.message || e), 3600);
+      }
       return;
     }
     case 'asr':
@@ -2471,8 +3291,11 @@ async function handleAction(act, el) {
     case 'note-export': {
       const n = store.getNote(el.dataset.id);
       if (!n) return;
-      const res = await saveTextFile(`随心记-笔记-${stamp(new Date(n.createdAt))}.md`, noteToMarkdown(n));
+      const filename = `随心记-笔记-${stamp(new Date(n.createdAt))}.md`;
+      const md = noteToMarkdown(n);
+      const res = await saveTextFile(filename, md);
       toast(saveResultTip(res, 'Markdown'), res === 'cancelled' ? 2000 : 3600);
+      if (res === 'share-failed' || res === 'failed') showTextPreview('笔记 Markdown 预览', filename, md);
       return;
     }
     case 'note-copy': {
@@ -2497,8 +3320,9 @@ async function handleAction(act, el) {
         /* 忽略 */
       }
       render();
+      persistUndo('note', removed.note, removed.index, '笔记已删除');
       showUndoBar(
-        '笔记已删除',
+        '笔记已删除 · 刷新后短时间内可撤销（关闭页面后失效）',
         () => {
           store.restoreNote(removed.note, removed.index);
           render();
@@ -2526,6 +3350,49 @@ async function handleAction(act, el) {
     case 'minutes-gen':
       await runGenerateMinutes();
       return;
+    case 'min-tpl-apply': {
+      const selEl = document.getElementById('min-tpl-select');
+      const tpl = store.getMinuteTemplates().find((t) => t.id === (selEl ? selEl.value : ''));
+      if (!tpl) {
+        toast('请先选择模板');
+        return;
+      }
+      state.minuteForm.attendees = tpl.attendees || '';
+      state.minuteForm.topics = (tpl.topics || []).join('\n');
+      render();
+      toast(`已填充模板「${tpl.name}」的参会人与议题`, 2600);
+      return;
+    }
+    case 'min-tpl-save': {
+      const nameEl = document.getElementById('min-tpl-name');
+      const name = nameEl ? nameEl.value.trim() : '';
+      if (!name) {
+        toast('请先填写模板名称');
+        return;
+      }
+      const tpl = store.addMinuteTemplate({
+        name,
+        attendees: state.minuteForm.attendees,
+        topics: splitLines(state.minuteForm.topics),
+      });
+      render();
+      toast(`已保存模板「${tpl.name}」`, 2400);
+      return;
+    }
+    case 'min-tpl-delete': {
+      const selEl = document.getElementById('min-tpl-select');
+      const tpl = store.getMinuteTemplates().find((t) => t.id === (selEl ? selEl.value : ''));
+      if (!tpl) {
+        toast('请先选择要删除的模板');
+        return;
+      }
+      const ok = await confirmDialog(`确定删除纪要模板「${tpl.name}」吗？`, '删除');
+      if (!ok) return;
+      store.deleteMinuteTemplate(tpl.id);
+      render();
+      toast('模板已删除');
+      return;
+    }
     case 'min-export-sel': {
       const minutes = sortDesc(store.getMinutes()).filter((m) => state.minuteExportSel.has(m.id));
       if (!minutes.length) {
@@ -2533,8 +3400,10 @@ async function handleAction(act, el) {
         return;
       }
       const md = minutes.map(minuteToMarkdown).join('\n');
-      const res = await saveTextFile(`随心记-会议纪要-${stamp()}.md`, md);
+      const filename = `随心记-会议纪要-${dateTag()}-${stamp().split('-')[1]}.md`;
+      const res = await saveTextFile(filename, md);
       toast(saveResultTip(res, `${minutes.length} 条纪要 Markdown`), res === 'cancelled' ? 2000 : 3600);
+      if (res === 'share-failed' || res === 'failed') showTextPreview('会议纪要 Markdown 预览', filename, md);
       return;
     }
     case 'open-minute':
@@ -2556,8 +3425,11 @@ async function handleAction(act, el) {
     case 'minute-export': {
       const m = store.getMinute(el.dataset.id);
       if (!m) return;
-      const res = await saveTextFile(`随心记-会议纪要-${stamp(new Date(m.createdAt))}.md`, minuteToMarkdown(m));
+      const filename = `随心记-会议纪要-${stamp(new Date(m.createdAt))}.md`;
+      const md = minuteToMarkdown(m);
+      const res = await saveTextFile(filename, md);
       toast(saveResultTip(res, 'Markdown'), res === 'cancelled' ? 2000 : 3600);
+      if (res === 'share-failed' || res === 'failed') showTextPreview('会议纪要 Markdown 预览', filename, md);
       return;
     }
     case 'minute-copy': {
@@ -2579,7 +3451,8 @@ async function handleAction(act, el) {
         /* 忽略 */
       }
       render();
-      showUndoBar('纪要已删除', () => {
+      persistUndo('minute', removed.minute, removed.index, '纪要已删除');
+      showUndoBar('纪要已删除 · 刷新后短时间内可撤销（关闭页面后失效）', () => {
         store.restoreMinute(removed.minute, removed.index);
         render();
         toast('已恢复这条纪要', 2400);
@@ -2588,6 +3461,29 @@ async function handleAction(act, el) {
     }
 
     // 设置页
+    case 'tag-delete': {
+      const tag = el.dataset.tag;
+      const ok = await confirmDialog(`确定删除自定义标签「${tag}」吗？\n使用这个标签的笔记会改回「随手记」。`, '删除');
+      if (!ok) return;
+      store.removeTag(tag);
+      if (state.noteFilter.tag === tag) state.noteFilter.tag = '全部';
+      render();
+      toast(`已删除标签「${tag}」`);
+      return;
+    }
+    case 'open-privacy': {
+      state.sub = { type: 'privacy' };
+      state.mdPreview = null;
+      pushHistory();
+      render();
+      window.scrollTo(0, 0);
+      return;
+    }
+    case 'copy-share-text': {
+      const ok = await copyText(shareFriendText());
+      toast(ok ? '推荐文案已复制，可直接发给朋友' : '复制失败，请手动复制链接', 3000);
+      return;
+    }
     case 'test-alarm': {
       unlockAudio();
       startAlarmLoop();
@@ -2660,6 +3556,8 @@ $('#view').addEventListener('input', (e) => {
     state.minuteForm.time = t.value;
   } else if (t.id === 'min-att') {
     state.minuteForm.attendees = t.value;
+  } else if (t.id === 'min-topics') {
+    state.minuteForm.topics = t.value;
   } else if (state.minuteEdit) {
     const map = {
       'me-time': 'time',
@@ -2688,6 +3586,18 @@ $('#view').addEventListener('change', (e) => {
     const f = t.files && t.files[0];
     t.value = '';
     if (f) handleBackupImport(f);
+    return;
+  }
+  if (t.id === 'note-scope') {
+    state.noteFilter.scope = t.value || 'all';
+    refreshNoteList();
+    return;
+  }
+  if (t.matches && t.matches('input[data-pick-todo]')) {
+    const idx = Number(t.dataset.pickTodo);
+    if (t.checked) state.todoSel.add(idx);
+    else state.todoSel.delete(idx);
+    updateTodoBatchUi();
     return;
   }
   if (t.matches && t.matches('input[data-pick-note]')) {
@@ -2721,6 +3631,8 @@ $('#view').addEventListener('change', (e) => {
     store.saveSettings(s);
     if (key === 'reuseText') {
       render();
+    } else if (key === 'theme') {
+      applyTheme();
     }
     toast('已保存');
   }
@@ -2759,6 +3671,9 @@ $('#tabbar').addEventListener('click', (e) => {
   state.editingMinute = false;
   state.minuteEdit = null;
   state.errors = {};
+  state.todoSel = new Set();
+  state.mdPreview = null;
+  state.newTagOpen = false;
   render();
   window.scrollTo(0, 0);
 });
@@ -2776,6 +3691,8 @@ window.addEventListener('popstate', () => {
     state.aiEdit = null;
     state.editingMinute = false;
     state.minuteEdit = null;
+    state.todoSel = new Set();
+    state.mdPreview = null;
     state.errors = {};
     render();
   }
@@ -2864,9 +3781,95 @@ function syncKeyboard() {
   document.documentElement.style.setProperty('--kb', kb + 'px');
 }
 
+// ---------------- 导出预览 / 新手引导 全局事件 ----------------
+$('#preview-close').addEventListener('click', hideTextPreview);
+$('#preview-mask').addEventListener('click', (e) => {
+  if (e.target === $('#preview-mask')) hideTextPreview();
+});
+$('#preview-copy').addEventListener('click', async () => {
+  if (!state.preview) return;
+  const ok = await copyText(state.preview.text);
+  toast(ok ? '已复制全文，可手动粘贴' : '复制失败，请长按文本框全选复制', 2800);
+});
+$('#preview-download').addEventListener('click', () => {
+  if (!state.preview) return;
+  const isJson = /\.json$/i.test(state.preview.filename || '');
+  const blob = new Blob([state.preview.text], {
+    type: isJson ? 'application/json;charset=utf-8' : 'text/markdown;charset=utf-8',
+  });
+  const ok = downloadBlob(state.preview.filename || '随心记-导出.md', blob);
+  toast(ok ? '已触发下载；若未自动保存可到「文件 → 下载」查看' : '下载失败，请点「复制全文」手动粘贴', 3000);
+});
+
+$('#onboard-mask').addEventListener('click', (e) => {
+  const btn = e.target.closest('button');
+  if (!btn) return;
+  if (btn.id === 'onboard-prev') {
+    state.onboardStep = Math.max(0, state.onboardStep - 1);
+    renderOnboarding();
+  } else if (btn.id === 'onboard-next') {
+    if (state.onboardStep === 0) {
+      const input = $('#onboard-key');
+      state.onboardKey = input ? input.value : '';
+    }
+    state.onboardStep = Math.min(2, state.onboardStep + 1);
+    renderOnboarding();
+  } else if (btn.id === 'onboard-skip') {
+    store.markOnboarded();
+    const mask = $('#onboard-mask');
+    if (mask) mask.classList.add('hidden');
+    render();
+    toast('已跳过引导，可随时到「设置」填写 API Key', 2800);
+  } else if (btn.id === 'onboard-finish') {
+    finishOnboarding();
+  }
+});
+
+// 从 URL 参数接收文本（适配 iOS 快捷指令）：?text=... 或 ?content=...，可选 &tag=待办
+function consumeUrlText() {
+  try {
+    const params = new URLSearchParams(location.search);
+    const raw = params.get('text') || params.get('content');
+    if (!raw) return false;
+    const incoming = String(raw).trim();
+    if (!incoming) return false;
+    const prev = String(state.draft.content || '').replace(/\s+$/, '');
+    state.draft.content = prev ? prev + '\n' + incoming : incoming;
+    const tag = params.get('tag');
+    if (tag && store.getTags().includes(tag)) state.draft.tag = tag;
+    store.saveDraft(state.draft);
+    ['text', 'content', 'tag'].forEach((k) => params.delete(k));
+    const qs = params.toString();
+    try {
+      history.replaceState(null, '', location.pathname + (qs ? '?' + qs : '') + location.hash);
+    } catch (e) {
+      /* 忽略 */
+    }
+    state.tab = 'record';
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
 // ---------------- 启动 ----------------
 function init() {
-  state.minuteForm = { time: localDatetimeValue(new Date()), attendees: '' };
+  applyTheme();
+  try {
+    if (window.matchMedia) {
+      const mq = window.matchMedia('(prefers-color-scheme: dark)');
+      if (mq.addEventListener) {
+        mq.addEventListener('change', () => {
+          const s = store.getSettings();
+          if (((s.ui && s.ui.theme) || 'auto') === 'auto') applyTheme();
+        });
+      }
+    }
+  } catch (e) {
+    /* 忽略 */
+  }
+  state.minuteForm = { time: localDatetimeValue(new Date()), attendees: '', topics: '' };
+  const fromUrl = consumeUrlText();
   if ('serviceWorker' in navigator) {
     let hadController = !!navigator.serviceWorker.controller;
     navigator.serviceWorker.addEventListener('controllerchange', () => {
@@ -2910,6 +3913,10 @@ function init() {
   restoreDueAlerts();
   renderAlert();
   render();
+  // 刷新/重开后短时间内恢复删除撤销条
+  restorePersistedUndo();
+  if (!store.isOnboarded()) showOnboarding(true);
+  if (fromUrl) setTimeout(() => toast('已从链接导入文字到草稿', 3200), 500);
 }
 
 init();

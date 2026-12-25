@@ -4,6 +4,10 @@ const LS_MINUTES = 'sxj_minutes_v1';
 const LS_SETTINGS = 'sxj_settings_v1';
 const LS_DRAFT = 'sxj_draft_v1';
 const LS_BACKUP_META = 'sxj_backup_meta_v1';
+const LS_TAGS = 'sxj_tags_v1';
+const LS_UNDO = 'sxj_undo_v1';
+const LS_MINUTE_TPL = 'sxj_minute_tpl_v1';
+const LS_ONBOARD = 'sxj_onboard_v1';
 const DB_NAME = 'sxj_audio_v1';
 const DB_STORE = 'audio';
 
@@ -20,6 +24,12 @@ export const DEFAULT_SETTINGS = {
     baseUrl: 'https://api.siliconflow.cn/v1',
     apiKey: '',
     model: 'FunAudioLLM/SenseVoiceSmall',
+  },
+  privacy: {
+    confirmKey: false,
+  },
+  ui: {
+    theme: 'auto',
   },
 };
 
@@ -43,6 +53,58 @@ function write(key, val) {
   localStorage.setItem(key, JSON.stringify(val));
 }
 
+// ---------- 标签（默认 3 个 + 自定义） ----------
+function cleanTagName(name) {
+  return String(name === null || name === undefined ? '' : name).trim().slice(0, 12);
+}
+
+/** 自定义标签列表（不含默认标签） */
+export function getCustomTags() {
+  const list = read(LS_TAGS, []);
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const raw of list) {
+    const t = cleanTagName(raw);
+    if (!t || t === '全部' || TAGS.includes(t) || out.includes(t)) continue;
+    out.push(t);
+  }
+  return out;
+}
+
+/** 全部可用标签：默认标签在前，自定义在后 */
+export function getTags() {
+  return [...TAGS, ...getCustomTags()];
+}
+
+/** 新增自定义标签；已存在或名称不合法时返回原因 */
+export function addTag(name) {
+  const t = cleanTagName(name);
+  if (!t) return { ok: false, reason: '标签名不能为空' };
+  if (t === '全部') return { ok: false, reason: '「全部」是筛选按钮，不能作为标签名' };
+  if (getTags().includes(t)) return { ok: false, reason: '这个标签已经存在了' };
+  write(LS_TAGS, [...getCustomTags(), t]);
+  return { ok: true, tag: t };
+}
+
+/** 删除自定义标签：用了该标签的笔记与草稿自动改回「随手记」 */
+export function removeTag(name) {
+  const custom = getCustomTags();
+  if (!custom.includes(name)) return false;
+  write(LS_TAGS, custom.filter((t) => t !== name));
+  const notes = getNotes();
+  let changed = false;
+  notes.forEach((n) => {
+    if (n && n.tag === name) {
+      n.tag = '随手记';
+      changed = true;
+    }
+  });
+  if (changed) saveNotes(notes);
+  const d = getDraft();
+  if (d.tag === name) saveDraft({ ...d, tag: '随手记' });
+  return true;
+}
+
 // ---------- 笔记 ----------
 export function getNotes() {
   const list = read(LS_NOTES, []);
@@ -62,8 +124,9 @@ export function addNote({ content = '', tag = '随手记', recordings = [] } = {
   const note = {
     id: uid('n'),
     content,
-    tag: TAGS.includes(tag) ? tag : '随手记',
+    tag: getTags().includes(tag) ? tag : '随手记',
     aiText: '',
+    starred: false,
     recordings,
     remindAt: null, // 定时提醒时间（ISO 字符串）；null 表示未设置
     remindDone: false,
@@ -188,6 +251,8 @@ export function getSettings() {
   return {
     text: { ...DEFAULT_SETTINGS.text, ...(s && typeof s.text === 'object' ? s.text : {}) },
     asr: { ...DEFAULT_SETTINGS.asr, ...(s && typeof s.asr === 'object' ? s.asr : {}) },
+    privacy: { ...DEFAULT_SETTINGS.privacy, ...(s && typeof s.privacy === 'object' ? s.privacy : {}) },
+    ui: { ...DEFAULT_SETTINGS.ui, ...(s && typeof s.ui === 'object' ? s.ui : {}) },
   };
 }
 
@@ -195,17 +260,91 @@ export function saveSettings(settings) {
   write(LS_SETTINGS, settings);
 }
 
+// ---------- 会议纪要模板（多套参会人 + 议题） ----------
+export function getMinuteTemplates() {
+  const list = read(LS_MINUTE_TPL, []);
+  return Array.isArray(list) ? list.filter((t) => t && typeof t === 'object' && t.id) : [];
+}
+
+export function saveMinuteTemplates(list) {
+  write(LS_MINUTE_TPL, Array.isArray(list) ? list : []);
+}
+
+export function addMinuteTemplate({ name = '', attendees = '', topics = [] } = {}) {
+  const list = getMinuteTemplates();
+  const tpl = {
+    id: uid('tpl'),
+    name: String(name || '').trim().slice(0, 20) || '未命名模板',
+    attendees: String(attendees || '').trim(),
+    topics: Array.isArray(topics) ? topics.map((x) => String(x).trim()).filter(Boolean) : splitTopicLines(topics),
+    createdAt: new Date().toISOString(),
+  };
+  list.push(tpl);
+  saveMinuteTemplates(list);
+  return tpl;
+}
+
+export function deleteMinuteTemplate(id) {
+  saveMinuteTemplates(getMinuteTemplates().filter((t) => t.id !== id));
+}
+
+function splitTopicLines(v) {
+  return String(v || '')
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+// ---------- 撤销记录（短暂持久化：刷新后短时间内仍可撤销） ----------
+export function getUndo() {
+  const u = read(LS_UNDO, null);
+  if (!u || typeof u !== 'object') return null;
+  return u;
+}
+
+export function saveUndo(entry) {
+  if (!entry) return;
+  write(LS_UNDO, entry);
+}
+
+export function clearUndo() {
+  try {
+    localStorage.removeItem(LS_UNDO);
+  } catch (e) {
+    /* 忽略 */
+  }
+}
+
+// ---------- 首次引导标记 ----------
+export function isOnboarded() {
+  try {
+    return localStorage.getItem(LS_ONBOARD) === '1';
+  } catch (e) {
+    return true;
+  }
+}
+
+export function markOnboarded() {
+  try {
+    localStorage.setItem(LS_ONBOARD, '1');
+  } catch (e) {
+    /* 忽略 */
+  }
+}
+
 // ---------- 草稿（记录页输入框，意外刷新/切后台不丢） ----------
 export function getDraft() {
   const d = read(LS_DRAFT, null);
+  const tags = getTags();
   return {
     content: d && typeof d.content === 'string' ? d.content : '',
-    tag: d && TAGS.includes(d.tag) ? d.tag : '随手记',
+    tag: d && tags.includes(d.tag) ? d.tag : '随手记',
   };
 }
 
 export function saveDraft(draft) {
-  write(LS_DRAFT, { content: draft.content || '', tag: draft.tag || '随手记' });
+  const tags = getTags();
+  write(LS_DRAFT, { content: draft.content || '', tag: tags.includes(draft.tag) ? draft.tag : '随手记' });
 }
 
 // ---------- 备份记录 ----------
@@ -234,25 +373,105 @@ export function buildBackup() {
     exportedAt: new Date().toISOString(),
     notes: getNotes(),
     minutes: getMinutes(),
+    tags: getCustomTags(),
+    minuteTemplates: getMinuteTemplates(),
     settings: {
       text: { baseUrl: s.text.baseUrl, model: s.text.model },
       asr: { reuseText: s.asr.reuseText, baseUrl: s.asr.baseUrl, model: s.asr.model },
+      ui: { theme: s.ui.theme },
     },
   };
 }
 
-/** 导入备份（覆盖现有笔记与纪要；保留本机 API Key 与音频） */
-export function importBackup(obj) {
-  if (!obj || typeof obj !== 'object' || !Array.isArray(obj.notes) || !Array.isArray(obj.minutes)) {
-    throw new Error('备份文件格式不正确：缺少 notes / minutes');
+/** 导入前校验备份内容；不修改任何本地数据（纯校验，便于失败时保持现状） */
+export function validateBackup(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return { ok: false, error: '备份内容不是有效的对象' };
+  }
+  if (!Array.isArray(obj.notes)) return { ok: false, error: '备份缺少笔记列表（notes）' };
+  if (!Array.isArray(obj.minutes)) return { ok: false, error: '备份缺少纪要列表（minutes）' };
+  for (let i = 0; i < obj.notes.length; i++) {
+    const n = obj.notes[i];
+    if (!n || typeof n !== 'object' || typeof n.id !== 'string' || !n.id) {
+      return { ok: false, error: `第 ${i + 1} 条笔记格式不正确（缺少 id）` };
+    }
+    if (n.content !== undefined && typeof n.content !== 'string') {
+      return { ok: false, error: `第 ${i + 1} 条笔记的正文格式不正确` };
+    }
+    if (n.recordings !== undefined && !Array.isArray(n.recordings)) {
+      return { ok: false, error: `第 ${i + 1} 条笔记的录音列表格式不正确` };
+    }
+    if (Array.isArray(n.recordings)) {
+      for (const r of n.recordings) {
+        if (!r || typeof r !== 'object' || typeof r.id !== 'string' || !r.id) {
+          return { ok: false, error: `第 ${i + 1} 条笔记里有录音缺少 id` };
+        }
+      }
+    }
+  }
+  for (let i = 0; i < obj.minutes.length; i++) {
+    const m = obj.minutes[i];
+    if (!m || typeof m !== 'object' || typeof m.id !== 'string' || !m.id) {
+      return { ok: false, error: `第 ${i + 1} 条纪要格式不正确（缺少 id）` };
+    }
+  }
+  if (obj.tags !== undefined && !Array.isArray(obj.tags)) {
+    return { ok: false, error: '备份里的标签列表格式不正确' };
+  }
+  if (obj.minuteTemplates !== undefined && !Array.isArray(obj.minuteTemplates)) {
+    return { ok: false, error: '备份里的纪要模板格式不正确' };
+  }
+  return { ok: true, noteCount: obj.notes.length, minuteCount: obj.minutes.length };
+}
+
+/**
+ * 导入备份：先校验，校验失败直接抛错且不改动现有数据。
+ * @param {object} obj 备份对象
+ * @param {{mode?: 'overwrite'|'append'}} [opts] 默认覆盖；append 保留现有笔记/纪要并追加
+ */
+export function importBackup(obj, opts = {}) {
+  const v = validateBackup(obj);
+  if (!v.ok) throw new Error('备份文件校验失败：' + v.error);
+  const mode = opts && opts.mode === 'append' ? 'append' : 'overwrite';
+  if (mode === 'append') {
+    write(LS_NOTES, [...getNotes(), ...obj.notes]);
+    write(LS_MINUTES, [...getMinutes(), ...obj.minutes]);
+    if (Array.isArray(obj.tags)) {
+      const merged = [...getCustomTags()];
+      obj.tags.forEach((t) => {
+        const name = cleanTagName(t);
+        if (name && name !== '全部' && !TAGS.includes(name) && !merged.includes(name)) merged.push(name);
+      });
+      write(LS_TAGS, merged);
+    }
+    if (Array.isArray(obj.minuteTemplates)) {
+      const cur = getMinuteTemplates();
+      const ids = new Set(cur.map((t) => t.id));
+      const add = obj.minuteTemplates.filter((t) => t && typeof t === 'object' && t.id && !ids.has(t.id));
+      saveMinuteTemplates([...cur, ...add]);
+    }
+    return;
   }
   write(LS_NOTES, obj.notes);
   write(LS_MINUTES, obj.minutes);
+  if (Array.isArray(obj.tags)) {
+    const custom = [];
+    obj.tags.forEach((t) => {
+      const name = cleanTagName(t);
+      if (name && name !== '全部' && !TAGS.includes(name) && !custom.includes(name)) custom.push(name);
+    });
+    write(LS_TAGS, custom);
+  }
+  if (Array.isArray(obj.minuteTemplates)) {
+    saveMinuteTemplates(obj.minuteTemplates.filter((t) => t && typeof t === 'object' && t.id));
+  }
   if (obj.settings && typeof obj.settings === 'object') {
     const cur = getSettings();
     const next = {
       text: { ...cur.text, ...(obj.settings.text || {}) },
       asr: { ...cur.asr, ...(obj.settings.asr || {}) },
+      privacy: cur.privacy,
+      ui: { ...cur.ui, ...(obj.settings.ui || {}) },
     };
     saveSettings(next);
   }
@@ -264,6 +483,7 @@ export async function clearAllData() {
   localStorage.removeItem(LS_MINUTES);
   localStorage.removeItem(LS_DRAFT);
   localStorage.removeItem(LS_BACKUP_META);
+  localStorage.removeItem(LS_UNDO);
   await clearAudio().catch(() => {});
 }
 

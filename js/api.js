@@ -310,9 +310,12 @@ export async function generateMinutes(notes, meta) {
   const list = (notes || []).filter(Boolean);
   if (!list.length) throw new Error('请至少勾选一条笔记');
   const material = list.map((n, i) => noteMaterial(n, i + 1)).join('\n\n');
+  const topicsHint = meta && Array.isArray(meta.topics) && meta.topics.length
+    ? `\n预设议题：\n${meta.topics.map((t, i) => `${i + 1}. ${t}`).join('\n')}`
+    : '';
   const userMsg =
     `会议时间：${meta && meta.time ? meta.time : '（未填写）'}\n` +
-    `参会人：${meta && meta.attendees ? meta.attendees : '（未填写）'}\n\n` +
+    `参会人：${meta && meta.attendees ? meta.attendees : '（未填写）'}${topicsHint}\n\n` +
     `速记与录音转写材料：\n\n${material}`;
 
   const out = await chat(
